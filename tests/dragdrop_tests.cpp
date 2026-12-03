@@ -348,6 +348,14 @@ void TestReentrantRevoke(const std::wstring& fixture) {
 }
 
 void TestOutbound(const std::wstring& fixture) {
+    IDataObject* multiple=desk::testing::CreateFileReferencesDataObject({fixture,L"C:\\isolated\\second.txt"});
+    FORMATETC multipleFormat{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};STGMEDIUM multipleMedium{};
+    Check(multiple&&multiple->GetData(&multipleFormat,&multipleMedium)==S_OK&&
+        desk::PathsFromDrop(reinterpret_cast<HDROP>(multipleMedium.hGlobal))==std::vector<std::wstring>{fixture,L"C:\\isolated\\second.txt"},
+        "multiple selected references export an ordered, terminated native file list");
+    ReleaseStgMedium(&multipleMedium);if(multiple)multiple->Release();
+    Check(!desk::testing::CreateFileReferencesDataObject({})&&
+        !desk::testing::CreateFileReferencesDataObject({fixture,L"relative.txt"}),"empty or partly invalid group drags are rejected together");
     IDataObject* data = desk::testing::CreateFileReferenceDataObject(fixture);
     Check(data != nullptr, "create outbound Unicode reference data object");
     if (!data) return;

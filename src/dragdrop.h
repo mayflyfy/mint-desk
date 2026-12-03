@@ -33,6 +33,9 @@ void RevokeFileDrop(HWND window);
 DWORD DragFileReference(HWND owner, const std::wstring& path, HICON icon = nullptr,
                         bool* droppedOnDesktop = nullptr,
                         bool (*beforeExternalDrop)(void*) = nullptr,void* externalContext = nullptr);
+DWORD DragFileReferences(HWND owner, const std::vector<std::wstring>& paths, HICON icon = nullptr,
+                        bool* droppedOnDesktop = nullptr,
+                        bool (*beforeExternalDrop)(void*) = nullptr,void* externalContext = nullptr);
 
 namespace testing {
 // Returned bitmap is caller-owned, with straight alpha suitable for the Shell.
@@ -42,6 +45,7 @@ bool InitializeFileReferenceDragImage(IDataObject* data, HICON icon);
 IDropTarget* AcquireRegisteredFileDropTarget(HWND window);
 bool RegisterFileDropWithImageHelper(HWND window,const DropCallbacks& callbacks,IDropTargetHelper* helper);
 IDataObject* CreateFileReferenceDataObject(const std::wstring& path);
+IDataObject* CreateFileReferencesDataObject(const std::vector<std::wstring>& paths);
 bool IsDesktopDropWindow(HWND window);
 IDropSource* CreateFileReferenceDropSource(bool* droppedOnDesktop = nullptr,
     bool (*desktopDetector)(void*) = nullptr, void* detectorContext = nullptr,

@@ -11,6 +11,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <dwmapi.h>
+#include <wtsapi32.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -48,6 +49,7 @@ constexpr UINT_PTR kSaveTimer = 1, kDisplayTimer = 2;
 constexpr UINT_PTR kItemsTimer = 3;
 constexpr UINT_PTR kAnimationTimer = 10, kStatusTimer = 11;
 constexpr UINT_PTR kCaretTimer = 12, kDragScrollTimer = 13;
+constexpr UINT_PTR kBoxScrollTimer = 14;
 constexpr ULONGLONG kFeedbackDuration = 180;
 constexpr size_t kMaxItems = 2048, kMaxCards = 64, kMaxTotalItems = 20000;
 constexpr COLORREF kBg = RGB(20, 24, 30), kLine = RGB(48, 55, 65);
@@ -75,6 +77,11 @@ struct Card {
     UINT dpi = 96;
     std::vector<Item> items;
     int selected = -1, hovered = -1, scroll = 0;
+    std::vector<uint64_t> selectedTokens;
+    int selectionAnchor = -1, collapseSelectionOnUp = -1;
+    bool boxPending = false, boxSelecting = false, boxToggle = false;
+    POINT boxStart{},boxPoint{};
+    std::vector<uint64_t> boxBaseline;
     int wheelRemainder = 0;
     int headerHover = 0, headerPressed = 0, mouseDownItem = -1;
     POINT mouseDownPoint{}, dropPoint{};
@@ -136,8 +143,13 @@ struct Application {
     bool pendingQuit = false, preview = false, newCardRequest = false;
     bool quitting = false, displayChanging = false, trayAdded = false;
     bool desktopReady = true, sessionEnding = false;
+    bool sessionLocked = false, sessionNotifications = false;
+    unsigned startupReflows = 0;
+    std::vector<desk::MonitorInfo> monitors;
+    std::vector<desk::AppState::DisplayLayout> displayLayouts;
     uint32_t dragSourceId = 0;
     const std::wstring* dragReference = nullptr;
+    const std::vector<std::wstring>* dragReferences = nullptr;
     bool dragHandledInside = false;
     desk::ShellChangeWatch itemWatch;
     int exitCode = 0;
@@ -163,19 +175,46 @@ LRESULT CALLBACK SelectionPointer(int code, WPARAM message, LPARAM parameter) {
 }
 void SyncSelectionHook() {
     const bool selected=std::any_of(app.cards.begin(),app.cards.end(),
-        [](const std::unique_ptr<Card>& card){return card->selected>=0;});
+        [](const std::unique_ptr<Card>& card){return card->selected>=0 || !card->selectedTokens.empty();});
     if (selected && !app.selectionHook && !app.quitting)
         app.selectionHook=SetWindowsHookExW(WH_MOUSE_LL,SelectionPointer,app.instance,0);
     else if (!selected && app.selectionHook) { UnhookWindowsHookEx(app.selectionHook); app.selectionHook=nullptr; }
 }
 void Invalidate(Card& c) { SyncSelectionHook(); InvalidateRect(c.hwnd, nullptr, FALSE); }
+bool ItemSelected(const Card& card,int index) {
+    return index>=0 && index<static_cast<int>(card.items.size()) &&
+        (index==card.selected || std::find(card.selectedTokens.begin(),card.selectedTokens.end(),card.items[index].token)!=card.selectedTokens.end());
+}
+void SelectSingle(Card& card,int index) {
+    card.selectedTokens.clear();card.selected=index;card.selectionAnchor=index;
+}
+std::vector<std::wstring> SelectedReferences(const Card& card) {
+    std::vector<std::wstring> paths;
+    for(size_t i=0;i<card.items.size();++i)if(ItemSelected(card,static_cast<int>(i)))paths.push_back(card.state.paths[i]);
+    return paths;
+}
+void SelectRange(Card& card,int index,bool keep) {
+    const int anchor=std::max(0,std::min(static_cast<int>(card.items.size())-1,
+        card.selectionAnchor>=0?card.selectionAnchor:(card.selected>=0?card.selected:index)));
+    if(!keep)card.selectedTokens.clear();
+    for(int i=std::min(anchor,index);i<=std::max(anchor,index);++i)
+        if(std::find(card.selectedTokens.begin(),card.selectedTokens.end(),card.items[i].token)==card.selectedTokens.end())card.selectedTokens.push_back(card.items[i].token);
+    card.selectionAnchor=anchor;card.selected=index;
+}
 void Notify(Card& c,const std::wstring& message);
 void SyncItemWatches();
+void CommitCardPlacement(Card& card) {
+    if (app.displayChanging || app.sessionLocked || card.placing) return;
+    const auto monitors = desk::EnumerateMonitors();
+    card.state.height = desk::CardForDisplays(card.state,app.displayLayouts,monitors).height;
+    desk::CaptureCardRect(card.state,card.hwnd);
+    desk::RememberCardPlacement(app.displayLayouts,card.state,monitors);
+}
 void Dirty() { if (!app.quitting && !app.displayChanging && !app.preview) SetTimer(app.controller, kSaveTimer, 350, nullptr); }
 
 void ClearSelection(Card& card) {
-    if (card.selected < 0) return;
-    card.selected = -1; Invalidate(card);
+    if (card.selected < 0 && card.selectedTokens.empty()) return;
+    SelectSingle(card,-1);Invalidate(card);
 }
 void ClearSelections(const Card* keep = nullptr) {
     for (auto& card : app.cards) if (card.get() != keep) ClearSelection(*card);
@@ -214,9 +253,14 @@ struct ModalScope {
 };
 struct CardDragScope {
     CardDragScope(Card& source,const std::wstring& reference) {
+        app.dragReferences=nullptr;
         app.dragSourceId=source.state.id;app.dragReference=&reference;app.dragHandledInside=false;
     }
-    void Finish(){app.dragSourceId=0;app.dragReference=nullptr;app.dragHandledInside=false;}
+    CardDragScope(Card& source,const std::vector<std::wstring>& references) {
+        app.dragSourceId=source.state.id;app.dragReferences=&references;
+        app.dragReference=references.empty()?nullptr:&references.front();app.dragHandledInside=false;
+    }
+    void Finish(){app.dragSourceId=0;app.dragReference=nullptr;app.dragReferences=nullptr;app.dragHandledInside=false;}
     ~CardDragScope(){Finish();}
 };
 
@@ -230,6 +274,14 @@ struct ExternalVisibilityScope {
         self.exposed=true;return true;
     }
     ~ExternalVisibilityScope(){if(exposed&&!app.quitting)desk::HideDesktopItem(actual);}
+};
+struct ExternalSelectionScope {
+    std::vector<std::unique_ptr<ExternalVisibilityScope>> entries;
+    static bool Prepare(void* context) {
+        for(auto& entry:static_cast<ExternalSelectionScope*>(context)->entries)
+            if(!ExternalVisibilityScope::Prepare(entry.get()))return false;
+        return true;
+    }
 };
 
 desk::DesktopManageResult ManageDesktopPath(const std::wstring& path) {
@@ -414,7 +466,7 @@ void SnapCardRect(Card& card, RECT& proposed, desk::SnapEdge edge, bool feedback
     if (card.state.locked) return;
     std::vector<RECT> workAreas, peers;
     if (snapping) {
-        const auto monitors=desk::EnumerateMonitors();
+        const auto& monitors=app.monitors;
         workAreas.reserve(monitors.size()); peers.reserve(app.cards.size());
         for (const auto& monitor:monitors) workAreas.push_back(monitor.work);
         for (auto& peer:app.cards) {
@@ -523,7 +575,11 @@ std::wstring FallbackLabel(const std::wstring& path) {
 
 void QueueVisual(Card& c, size_t index) {
     auto& item = c.items[index];
+    const auto previousToken=item.token;
     item.token = app.nextToken++;
+    for(auto& token:c.selectedTokens)if(token==previousToken)token=item.token;
+    for(auto& token:c.boxBaseline)if(token==previousToken)token=item.token;
+    std::sort(c.boxBaseline.begin(),c.boxBaseline.end());
     if (!app.worker) return;
     const auto& reference=c.state.paths[index];
     const auto resolved=desk::ResolveDesktopItem(reference);
@@ -550,8 +606,8 @@ void Save() {
     desk::AppState state;
     state.nextId = app.nextId;
     state.opacity = app.opacity;
+    state.displayLayouts = app.displayLayouts;
     for (auto& card : app.cards) {
-        if (IsWindow(card->hwnd) && !IsIconic(card->hwnd)) desk::CaptureCardRect(card->state, card->hwnd);
         state.cards.push_back(card->state);
     }
     const bool okay = desk::SaveState(state);
@@ -587,6 +643,27 @@ RECT ItemRect(const Card& c, int index) {
     r.top += row * RowHeight(c) - c.scroll;
     r.bottom = r.top + RowHeight(c);
     return r;
+}
+
+RECT BoxRect(const Card& card) {
+    return {std::min(card.boxStart.x,card.boxPoint.x),std::min(card.boxStart.y,card.boxPoint.y+card.scroll)-card.scroll,
+        std::max(card.boxStart.x,card.boxPoint.x),std::max(card.boxStart.y,card.boxPoint.y+card.scroll)-card.scroll};
+}
+void UpdateBoxSelection(Card& card,POINT point) {
+    const RECT area=ContentRect(card);
+    card.boxPoint={std::max(area.left,std::min(area.right,point.x)),std::max(area.top,std::min(area.bottom,point.y))};
+    const RECT box=BoxRect(card);card.selectedTokens.clear();card.selected=-1;
+    for(size_t i=0;i<card.items.size();++i) {
+        RECT cell=ItemRect(card,static_cast<int>(i)),intersection{};
+        InflateRect(&cell,-Dip(card,2),-Dip(card,2));
+        const bool hit=IntersectRect(&intersection,&cell,&box)!=FALSE;
+        const bool baseline=std::binary_search(card.boxBaseline.begin(),card.boxBaseline.end(),card.items[i].token);
+        if(card.boxToggle?(baseline!=hit):(baseline||hit)) {
+            card.selectedTokens.push_back(card.items[i].token);
+            if(card.selected<0)card.selected=static_cast<int>(i);
+        }
+    }
+    Invalidate(card);
 }
 
 int HitItem(const Card& c, POINT p) {
@@ -770,6 +847,7 @@ void DrawCardForeground(Card& c,HDC dc,const RECT& client,ULONGLONG now) {
     RECT content = ContentRect(c);
     SaveDC(dc); IntersectClipRect(dc, content.left, content.top, content.right, content.bottom);
     if (c.dropHovered) Fill(dc,content,Blend(kBg,kAccent,7));
+    if(c.boxSelecting){RECT region{},box=BoxRect(c);if(IntersectRect(&region,&box,&content))Fill(dc,region,Blend(kBg,kAccent,12));}
     if (c.items.empty()) {
         RECT hint=content;
         Text(dc,c.dropHovered?L"松开以添加":L"拖入文件或快捷方式",hint,c.font,c.dropHovered?kAccent:kMuted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
@@ -783,8 +861,8 @@ void DrawCardForeground(Card& c,HDC dc,const RECT& client,ULONGLONG now) {
             if (entering) OffsetRect(&cell,0,Dip(c,4)*(static_cast<int>(kFeedbackDuration)-feedback)/static_cast<int>(kFeedbackDuration));
             inner=cell;
             InflateRect(&inner, -Dip(c, 2), -Dip(c, 2));
-            if (i == c.selected || i == c.hovered) Fill(dc, inner, i==c.selected ? RGB(40, 65, 65) : kHover);
-            if (i==c.mouseDownItem || (c.draggingOut&&i==c.selected)) Fill(dc,inner,RGB(45,77,74));
+            if (ItemSelected(c,i) || i == c.hovered) Fill(dc, inner, ItemSelected(c,i) ? RGB(40, 65, 65) : kHover);
+            if (i==c.mouseDownItem || (c.draggingOut&&ItemSelected(c,i))) Fill(dc,inner,RGB(45,77,74));
             const auto& item = c.items[i];
             RECT label=cell;
             int ix, iy, iconSize;
@@ -822,6 +900,7 @@ void DrawCardForeground(Card& c,HDC dc,const RECT& client,ULONGLONG now) {
             Fill(dc,{mark.left-Dip(c,1),mark.top+Dip(c,3),mark.left+Dip(c,1),mark.bottom-Dip(c,3)},kAccent);
         }
     }
+    if(c.boxSelecting){const RECT box=BoxRect(c);SetDCBrushColor(dc,kAccent);FrameRect(dc,&box,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));}
     RestoreDC(dc, -1);
     if (MaxScroll(c)>0) Fill(dc, ScrollThumb(c), RGB(79, 90, 103));
     if (!c.status.empty()&&now<c.statusUntil) {
@@ -983,9 +1062,9 @@ void BeginRename(Card& c) {
 
 void ToggleCollapse(Card& c) {
     FinishRename(c,true);
-    desk::CaptureCardRect(c.state,c.hwnd);
     c.state.collapsed=!c.state.collapsed;
-    RECT rect=desk::ResolveCardRect(c.state,desk::EnumerateMonitors());
+    const auto monitors=desk::EnumerateMonitors();
+    RECT rect=desk::ResolveCardRect(desk::CardForDisplays(c.state,app.displayLayouts,monitors),monitors);
     c.placing=true; PlaceAtDesktop(c.hwnd,&rect); c.placing=false;
     Invalidate(c); UpdateWindow(c.hwnd); Dirty();
 }
@@ -1041,6 +1120,34 @@ HMENU BuildMenu(Card* c, bool itemMenu=false) {
 
 void Menu(Card* c, POINT point, bool itemMenu=false) {
     ModalScope modal;
+    if(c && itemMenu) {
+        auto references=SelectedReferences(*c);
+        std::vector<std::wstring> paths;
+        for(const auto& reference:references)paths.push_back(desk::ResolveDesktopItem(reference));
+        const auto result=desk::ShowFileContextMenu(c->hwnd,paths,point);
+        if(result==desk::ContextMenuResult::RemoveReference)HandleCommand(c,RemoveItem);
+        if(result==desk::ContextMenuResult::Rename && paths.size()==1) {
+            const auto slash=paths[0].find_last_of(L"\\/");
+            const auto name=desk::PromptFileName(c->hwnd,paths[0].substr(slash+1));
+            if(!name.empty()) {
+                ExternalVisibilityScope visibility{paths[0]};
+                if(ExternalVisibilityScope::Prepare(&visibility) && desk::RenameFileItem(c->hwnd,paths[0],name)) {
+                    const auto renamed=paths[0].substr(0,slash+1)+name;
+                    visibility.actual=renamed;
+                    for(auto& card:app.cards) {
+                        bool changed=false;
+                        for(auto& reference:card->state.paths)if(!_wcsicmp(reference.c_str(),references[0].c_str())){reference=renamed;changed=true;}
+                        if(changed){ReloadVisuals(*card);Invalidate(*card);}
+                    }
+                    if(!app.preview)ManageDesktopPath(renamed);
+                    Dirty();
+                } else Notify(*c,L"未能完成重命名，请检查文件是否被占用");
+            }
+        }
+        if(result!=desk::ContextMenuResult::Unavailable) {
+            SetTimer(app.controller,kItemsTimer,350,nullptr);return;
+        }
+    }
     HMENU menu=BuildMenu(c,itemMenu);
     HWND owner=c?c->hwnd:app.controller;
     if (c&&!itemMenu) { c->headerPressed=2; c->headerHover=2; Invalidate(*c); UpdateWindow(owner); }
@@ -1067,7 +1174,7 @@ void NewCardAtCursor() {
     const desk::MonitorInfo* target=&monitors[0];
     for (auto& monitor:monitors) if (Inside(monitor.work,cursor)) { target=&monitor; break; }
     desk::CardState state;
-    state.id=app.nextId++; state.title=L"新卡片"; state.monitor=target->device;
+    state.id=app.nextId++; state.title=L"新卡片"; state.monitor=desk::MonitorIdentity(*target);
     state.width=340; state.height=420;
     state.x=MulDiv(cursor.x-target->work.left,96,target->dpi)-28;
     state.y=MulDiv(cursor.y-target->work.top,96,target->dpi)-24;
@@ -1145,6 +1252,8 @@ void HandleCommand(Card* c, UINT command) {
                 }
             }
             const HWND window=c->hwnd;
+            for(auto& layout:app.displayLayouts)layout.placements.erase(std::remove_if(layout.placements.begin(),layout.placements.end(),
+                [&](const desk::AppState::Placement& placement){return placement.cardId==c->state.id;}),layout.placements.end());
             DestroyWindow(window);
             app.cards.erase(std::remove_if(app.cards.begin(),app.cards.end(),[&](const std::unique_ptr<Card>& card) {return card.get()==c;}),app.cards.end());
             SyncItemWatches();
@@ -1154,28 +1263,33 @@ void HandleCommand(Card* c, UINT command) {
     case Open: OpenSelected(*c); break;
     case Reveal:
         ShellAction(*c,command); break;
-    case RemoveItem:
+    case RemoveItem: {
         if(app.dragSourceId)break;
-        if (c->selected>=0 && c->selected<static_cast<int>(c->state.paths.size())) {
-            const auto& reference=c->state.paths[c->selected];
+        const auto selected=SelectedReferences(*c);
+        bool failed=false;
+        c->mouseDownItem=-1;c->collapseSelectionOnUp=-1;
+        if(GetCapture()==c->hwnd)ReleaseCapture();
+        for(const auto& reference:selected) {
             if (!app.preview&&ReferenceCount(reference)<=1&&!ReleaseDesktopWithPermission(reference)) {
-                Notify(*c,L"桌面项目暂时无法还原，请关闭占用它的程序后重试"); break;
+                failed=true;continue;
             }
-            c->mouseDownItem=-1;
-            if (GetCapture()==c->hwnd) ReleaseCapture();
-            if (c->items[c->selected].icon) DestroyIcon(c->items[c->selected].icon);
-            c->state.paths.erase(c->state.paths.begin()+c->selected);
-            c->items.erase(c->items.begin()+c->selected);
-            SyncItemWatches();
-            c->selected=std::min(c->selected,static_cast<int>(c->items.size())-1); c->hovered=-1;
-            ClampScroll(*c); Dirty();
-        } break;
+            const auto found=std::find(c->state.paths.begin(),c->state.paths.end(),reference);
+            if(found==c->state.paths.end())continue;
+            const size_t index=static_cast<size_t>(found-c->state.paths.begin());
+            if(c->items[index].icon)DestroyIcon(c->items[index].icon);
+            c->state.paths.erase(found);c->items.erase(c->items.begin()+index);
+        }
+        SelectSingle(*c,std::min(c->selected,static_cast<int>(c->items.size())-1));c->hovered=-1;
+        if(failed)Notify(*c,L"部分桌面项目暂时无法还原，请关闭占用它的程序后重试");
+        SyncItemWatches();ClampScroll(*c);Dirty();break;
+    }
     default: break;
     }
     Invalidate(*c);
 }
 
 void ClearDragFeedback(Card& c) {
+    c.collapseSelectionOnUp=-1;
     c.mouseDownItem=-1;c.draggingOut=false;c.hovered=-1;c.dropHovered=false;
     c.headerHover=0;c.headerPressed=0;c.lastAddedToken=0;c.feedbackActive=false;
     KillTimer(c.hwnd,kAnimationTimer);
@@ -1184,8 +1298,9 @@ void ClearDragFeedback(Card& c) {
 }
 
 Card* ActiveDragSource(const std::vector<std::wstring>& paths) {
-    if(!app.dragSourceId||!app.dragReference||paths.size()!=1||
-        _wcsicmp(desk::ReferenceForDesktopItem(paths[0]).c_str(),app.dragReference->c_str()))return nullptr;
+    if(!app.dragSourceId||!app.dragReference || paths.size()!=(app.dragReferences?app.dragReferences->size():1))return nullptr;
+    for(size_t i=0;i<paths.size();++i)if(_wcsicmp(desk::ReferenceForDesktopItem(paths[i]).c_str(),
+        (app.dragReferences?(*app.dragReferences)[i]:*app.dragReference).c_str()))return nullptr;
     for(auto& card:app.cards)if(card->state.id==app.dragSourceId)return card.get();
     return nullptr;
 }
@@ -1210,7 +1325,7 @@ bool MoveBetweenCards(Card& source,Card& target,const std::wstring& reference,bo
             rotate(source.state.paths);rotate(source.items);
             if(destination!=static_cast<int>(fromIndex))Dirty();
         }
-        ClearDragFeedback(source);source.selected=destination;EnsureSelectedVisible(source);Invalidate(source);return true;
+        ClearDragFeedback(source);SelectSingle(source,destination);EnsureSelectedVisible(source);Invalidate(source);return true;
     }
     const auto to=std::find_if(target.state.paths.begin(),target.state.paths.end(),[&](const std::wstring& path){return !_wcsicmp(path.c_str(),reference.c_str());});
     size_t toIndex=static_cast<size_t>(to-target.state.paths.begin());
@@ -1244,16 +1359,56 @@ bool MoveBetweenCards(Card& source,Card& target,const std::wstring& reference,bo
         if(source.items[fromIndex].icon)DestroyIcon(source.items[fromIndex].icon);
         source.items.erase(source.items.begin()+fromIndex);
         source.state.paths.erase(source.state.paths.begin()+fromIndex);
-        source.selected=-1;ClampScroll(source);
+        SelectSingle(source,-1);ClampScroll(source);
     }
     ClearDragFeedback(source);ClearDragFeedback(target);
     if(refreshIcon)try{QueueVisual(target,toIndex);}catch(...){/* Existing icon remains usable. */}
-    target.selected=static_cast<int>(toIndex);
+    SelectSingle(target,static_cast<int>(toIndex));
     if(target.state.collapsed)ToggleCollapse(target);
     EnsureSelectedVisible(target);
     if(IsWindowVisible(target.hwnd))FocusCard(target,target.hwnd);
     Invalidate(source);Invalidate(target);UpdateWindow(source.hwnd);UpdateWindow(target.hwnd);
     SyncItemWatches();Dirty();return true;
+}
+
+bool MoveSelectionBetweenCards(Card& source,Card& target,const std::vector<std::wstring>& references,bool copy,int insertion) {
+    if(references.size()==1)return MoveBetweenCards(source,target,references.front(),copy,insertion);
+    if(references.empty())return false;
+    auto included=[&](const std::wstring& path){return std::any_of(references.begin(),references.end(),[&](const std::wstring& value){return !_wcsicmp(path.c_str(),value.c_str());});};
+    if(&source==&target) {
+        std::vector<size_t> chosen,order;
+        size_t before=0;
+        for(size_t i=0;i<source.items.size();++i) {
+            if(included(source.state.paths[i])){chosen.push_back(i);if(static_cast<int>(i)<insertion)++before;}
+            else order.push_back(i);
+        }
+        if(chosen.size()!=references.size())return false;
+        const size_t destination=std::min(order.size(),static_cast<size_t>(std::max(0,insertion-static_cast<int>(before))));
+        order.insert(order.begin()+destination,chosen.begin(),chosen.end());
+        std::vector<std::wstring> paths;std::vector<Item> items;
+        paths.reserve(order.size());items.reserve(order.size());
+        for(size_t i:order)paths.push_back(source.state.paths[i]);
+        for(size_t i:order)items.push_back(std::move(source.items[i]));
+        source.state.paths.swap(paths);source.items.swap(items);
+        ClearDragFeedback(source);source.selected=static_cast<int>(destination);
+        source.selectionAnchor=source.selected;
+        source.selectedTokens.clear();
+        for(size_t i=destination;i<destination+chosen.size();++i)source.selectedTokens.push_back(source.items[i].token);
+        EnsureSelectedVisible(source);Invalidate(source);Dirty();return true;
+    }
+    size_t added=0,total=0;
+    for(const auto& card:app.cards)total+=card->items.size();
+    for(const auto& reference:references)
+        if(std::none_of(target.state.paths.begin(),target.state.paths.end(),[&](const std::wstring& path){return !_wcsicmp(path.c_str(),reference.c_str());}))++added;
+    if(target.items.size()+added>kMaxItems || (copy && total+added>kMaxTotalItems))return false;
+    target.state.paths.reserve(target.state.paths.size()+added);target.items.reserve(target.items.size()+added);
+    for(const auto& reference:references)if(!MoveBetweenCards(source,target,reference,copy))return false;
+    target.selectedTokens.clear();target.selected=-1;
+    for(size_t i=0;i<target.items.size();++i)if(included(target.state.paths[i])){
+        target.selectedTokens.push_back(target.items[i].token);if(target.selected<0)target.selected=static_cast<int>(i);
+    }
+    target.selectionAnchor=target.selected;
+    Invalidate(target);return true;
 }
 
 void SyncItemWatches() {
@@ -1285,7 +1440,7 @@ void ApplyItemStatus(Card& card, size_t index, VisualResult& result) {
     if (!result.inspected) return;
     card.items[index].watchDirectories = std::move(result.status.watchDirectories);
     if (result.status.missing) {
-        if (app.modalDepth) SetTimer(app.controller, kItemsTimer, 150, nullptr);
+        if (app.modalDepth || card.boxPending) SetTimer(app.controller, kItemsTimer, 150, nullptr);
         else {
             const auto& reference = card.state.paths[index];
             // Dropping a stale reference also retires its visibility journal.
@@ -1296,10 +1451,14 @@ void ApplyItemStatus(Card& card, size_t index, VisualResult& result) {
             card.mouseDownItem = -1;
             if (GetCapture() == card.hwnd) ReleaseCapture();
             if (card.items[index].icon) DestroyIcon(card.items[index].icon);
+            const auto token=card.items[index].token;
+            card.selectedTokens.erase(std::remove(card.selectedTokens.begin(),card.selectedTokens.end(),token),card.selectedTokens.end());
             card.items.erase(card.items.begin() + index);
             card.state.paths.erase(card.state.paths.begin() + index);
             if (card.selected == static_cast<int>(index)) card.selected = -1;
             else if (card.selected > static_cast<int>(index)) --card.selected;
+            if (card.selectionAnchor == static_cast<int>(index)) card.selectionAnchor = card.selected;
+            else if (card.selectionAnchor > static_cast<int>(index)) --card.selectionAnchor;
             card.hovered = -1;
             ClampScroll(card); Dirty();
         }
@@ -1327,7 +1486,8 @@ bool DropFiles(void* context,const std::vector<std::wstring>& paths,POINT screen
     if (paths.empty()) return false;
     POINT point=screenPoint;ScreenToClient(c.hwnd,&point);
     if(Card* source=ActiveDragSource(paths)) {
-        const bool accepted=MoveBetweenCards(*source,c,*app.dragReference,(keys&MK_CONTROL)!=0,
+        const auto references=app.dragReferences?*app.dragReferences:std::vector<std::wstring>{*app.dragReference};
+        const bool accepted=MoveSelectionBetweenCards(*source,c,references,(keys&MK_CONTROL)!=0,
             source==&c?InsertionIndex(c,point):-1);
         if(accepted) {
             app.dragHandledInside=true;
@@ -1404,11 +1564,13 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     case WM_NCLBUTTONDOWN: ClearSelections(); break;
     case WM_NCRBUTTONUP: case WM_CONTEXTMENU: {
         POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-        if (p.x==-1 && p.y==-1) { p={Dip(c,20),Dip(c,38)}; ClientToScreen(hwnd,&p); }
+        const bool keyboard=p.x==-1&&p.y==-1;
+        if(keyboard && c.selected>=0)EnsureSelectedVisible(c);
+        if (keyboard) { const RECT row=c.selected>=0?ItemRect(c,c.selected):ContentRect(c);p={row.left+Dip(c,12),row.top+Dip(c,8)};ClientToScreen(hwnd,&p); }
         POINT local=p; ScreenToClient(hwnd,&local);
         ClearSelections(&c);
         const int index=HitItem(c,local);
-        if (index>=0) { c.selected=index; Invalidate(c); }
+        if (index>=0) { if(!ItemSelected(c,index))SelectSingle(c,index);else c.selected=index;Invalidate(c); }
         Menu(&c,p,index>=0); return 0;
     }
     case WM_LBUTTONDOWN: {
@@ -1429,7 +1591,29 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             } else { c.draggingScroll=true; c.scrollGrab=p.y-thumb.top; SetCapture(hwnd); }
             return 0;
         }
-        c.selected=HitItem(c,p); c.mouseDownItem=c.selected; c.mouseDownPoint=p;
+        const int index=HitItem(c,p);
+        c.collapseSelectionOnUp=-1;
+        if(index>=0) {
+            if(wp&MK_SHIFT)SelectRange(c,index,(wp&MK_CONTROL)!=0);
+            else if(wp&MK_CONTROL) {
+                std::vector<uint64_t> selected;
+                for(size_t i=0;i<c.items.size();++i)if(ItemSelected(c,static_cast<int>(i)) && static_cast<int>(i)!=index)selected.push_back(c.items[i].token);
+                if(!ItemSelected(c,index))selected.push_back(c.items[index].token);
+                c.selectedTokens=std::move(selected);c.selected=-1;
+                for(size_t i=0;i<c.items.size();++i)if(std::find(c.selectedTokens.begin(),c.selectedTokens.end(),c.items[i].token)!=c.selectedTokens.end()){c.selected=static_cast<int>(i);break;}
+                c.selectionAnchor=index;
+            } else if(ItemSelected(c,index)) {c.selected=index;c.collapseSelectionOnUp=index;}
+            else SelectSingle(c,index);
+        } else if(Inside(ContentRect(c),p)) {
+            c.boxBaseline.clear();
+            if(wp&(MK_CONTROL|MK_SHIFT))for(size_t i=0;i<c.items.size();++i)if(ItemSelected(c,static_cast<int>(i)))c.boxBaseline.push_back(c.items[i].token);
+            std::sort(c.boxBaseline.begin(),c.boxBaseline.end());
+            c.boxToggle=(wp&MK_CONTROL)!=0;c.boxStart={p.x,p.y+c.scroll};c.boxPoint=p;
+            c.boxPending=true;c.boxSelecting=false;
+            if(!(wp&(MK_CONTROL|MK_SHIFT)))SelectSingle(c,-1);
+            SetCapture(hwnd);
+        } else SelectSingle(c,-1);
+        c.mouseDownItem=index>=0&&ItemSelected(c,index)?index:-1;c.mouseDownPoint=p;
         if (c.mouseDownItem>=0) SetCapture(hwnd);
         Notify(c,L""); Invalidate(c); return 0;
     }
@@ -1437,11 +1621,17 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         if (HeaderHit(c,p)) return 0;
         if (p.y<Dip(c,32)) BeginRename(c);
-        else { c.selected=HitItem(c,p); OpenSelected(c); }
+        else { SelectSingle(c,HitItem(c,p)); OpenSelected(c); }
         return 0;
     }
     case WM_MOUSEMOVE: {
         POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        if(c.boxPending && GetCapture()==hwnd && (wp&MK_LBUTTON)) {
+            if(c.boxSelecting || abs(p.x-c.mouseDownPoint.x)>=GetSystemMetrics(SM_CXDRAG) || abs(p.y-c.mouseDownPoint.y)>=GetSystemMetrics(SM_CYDRAG)) {
+                c.boxSelecting=true;UpdateBoxSelection(c,p);SetTimer(hwnd,kBoxScrollTimer,80,nullptr);
+            }
+            return 0;
+        }
         if (c.draggingScroll) {
             RECT track=ScrollTrack(c), thumb=ScrollThumb(c);
             const int distance=Height(track)-Height(thumb);
@@ -1454,26 +1644,28 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             }
             if (abs(p.x-c.mouseDownPoint.x)>=GetSystemMetrics(SM_CXDRAG)||abs(p.y-c.mouseDownPoint.y)>=GetSystemMetrics(SM_CYDRAG)) {
                 const int index=c.mouseDownItem;
-                const std::wstring reference=c.state.paths[index];
-                const std::wstring path=desk::ResolveDesktopItem(reference);
+                const auto references=SelectedReferences(c);
+                std::vector<std::wstring> paths;
+                ExternalSelectionScope visibility;
+                bool managed=!references.empty();
+                for(const auto& reference:references) {
+                    paths.push_back(desk::ResolveDesktopItem(reference));
+                    visibility.entries.push_back(std::make_unique<ExternalVisibilityScope>(ExternalVisibilityScope{paths.back()}));
+                    managed=managed&&desk::IsManagedDesktopItem(reference);
+                }
                 HICON icon=c.items[index].icon;
                 if(app.dragSourceId)return 0;
                 ClearDragFeedback(c);c.draggingOut=true;Invalidate(c);UpdateWindow(hwnd);
                 ModalScope modal;
-                CardDragScope cardDrag(c,reference);
-                ExternalVisibilityScope visibility{path};
+                CardDragScope cardDrag(c,references);
                 bool desktopDrop=false;
-                const DWORD effect=desk::DragFileReference(hwnd,path,icon,desk::IsManagedDesktopItem(reference)?&desktopDrop:nullptr,
-                    ExternalVisibilityScope::Prepare,&visibility);
+                const DWORD effect=desk::DragFileReferences(hwnd,paths,icon,managed?&desktopDrop:nullptr,
+                    ExternalSelectionScope::Prepare,&visibility);
                 const bool handledInside=app.dragHandledInside;
                 cardDrag.Finish();
                 ClearDragFeedback(c);
                 if (desktopDrop) {
-                    if (!ReleaseDesktopWithPermission(reference)) {
-                        Notify(c,L"桌面项目暂时无法还原，请关闭占用它的程序后重试"); return 0;
-                    }
-                    const auto found=std::find(c.state.paths.begin(),c.state.paths.end(),reference);
-                    if (found!=c.state.paths.end()) { c.selected=static_cast<int>(found-c.state.paths.begin()); HandleCommand(&c,RemoveItem); }
+                    HandleCommand(&c,RemoveItem);
                     Invalidate(c); return 0;
                 }
                 if (effect!=DROPEFFECT_NONE&&!handledInside) StartFeedback(c,true,p);
@@ -1490,6 +1682,8 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP: {
         const POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         const int pressed=c.headerPressed;
+        if(c.collapseSelectionOnUp>=0 && !c.boxPending && !c.draggingOut)SelectSingle(c,c.collapseSelectionOnUp);
+        c.collapseSelectionOnUp=-1;c.boxPending=false;c.boxSelecting=false;KillTimer(hwnd,kBoxScrollTimer);
         c.headerPressed=0; c.mouseDownItem=-1; c.draggingScroll=false;
         if (GetCapture()==hwnd) ReleaseCapture();
         c.headerHover=HeaderHit(c,p); Invalidate(c);
@@ -1501,8 +1695,16 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CAPTURECHANGED:
+        c.boxPending=false;c.boxSelecting=false;KillTimer(hwnd,kBoxScrollTimer);
         c.draggingScroll=false; c.headerPressed=0; c.mouseDownItem=-1; Invalidate(c); return 0;
     case WM_TIMER:
+        if(wp==kBoxScrollTimer) {
+            if(!c.boxSelecting || GetCapture()!=hwnd){KillTimer(hwnd,kBoxScrollTimer);return 0;}
+            POINT p{};GetCursorPos(&p);ScreenToClient(hwnd,&p);const RECT area=ContentRect(c);const int previous=c.scroll;
+            if(p.y<area.top+Dip(c,16))c.scroll-=std::max(1,RowHeight(c)/2);
+            else if(p.y>area.bottom-Dip(c,16))c.scroll+=std::max(1,RowHeight(c)/2);
+            ClampScroll(c);if(c.scroll!=previous)UpdateBoxSelection(c,p);return 0;
+        }
         if(wp==kDragScrollTimer) {
             if(!c.dropHovered||!app.dragSourceId||c.state.collapsed)KillTimer(hwnd,kDragScrollTimer);
             else {
@@ -1541,13 +1743,17 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         if (wp==VK_DELETE) { HandleCommand(&c,RemoveItem); return 0; }
         if (wp==VK_F2) { BeginRename(c); return 0; }
         if (wp==VK_APPS || (wp==VK_F10 && GetKeyState(VK_SHIFT)<0)) { SendMessageW(hwnd,WM_CONTEXTMENU,0,MAKELPARAM(-1,-1)); return 0; }
-        if (wp==VK_ESCAPE) { c.selected=-1; c.status.clear(); Invalidate(c); return 0; }
+        if (wp==VK_ESCAPE) { c.boxPending=false;c.boxSelecting=false;KillTimer(hwnd,kBoxScrollTimer);if(GetCapture()==hwnd)ReleaseCapture();SelectSingle(c,-1);c.status.clear();Invalidate(c);return 0; }
+        if (wp==L'A' && GetKeyState(VK_CONTROL)<0) {
+            c.selectedTokens.clear();for(const auto& item:c.items)c.selectedTokens.push_back(item.token);
+            c.selected=count?0:-1;c.selectionAnchor=c.selected;Invalidate(c);return 0;
+        }
         if (GetKeyState(VK_CONTROL)<0 && (wp==L'O' || wp==L'N')) { HandleCommand(&c,wp==L'O'?AddFiles:NewCard); return 0; }
         if (!count) return 0;
         int index=c.selected;
         const int cols=c.state.layout==desk::Layout::Grid?Columns(c):1;
         if (index<0 && (wp==VK_LEFT || wp==VK_RIGHT || wp==VK_UP || wp==VK_DOWN)) {
-            c.selected=0; EnsureSelectedVisible(c); Invalidate(c); return 0;
+            SelectSingle(c,0); EnsureSelectedVisible(c); Invalidate(c); return 0;
         }
         if (wp==VK_HOME) index=0; else if (wp==VK_END) index=count-1;
         else if (wp==VK_LEFT) index=std::max(0,index-1); else if (wp==VK_RIGHT) index=std::min(count-1,index+1);
@@ -1555,7 +1761,8 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         else if (wp==VK_PRIOR) index=std::max(0,index-std::max(1,Height(ContentRect(c))/RowHeight(c))*cols);
         else if (wp==VK_NEXT) index=std::min(count-1,index+std::max(1,Height(ContentRect(c))/RowHeight(c))*cols);
         else return 0;
-        c.selected=index; EnsureSelectedVisible(c); Invalidate(c); return 0;
+        if(GetKeyState(VK_SHIFT)<0)SelectRange(c,index,GetKeyState(VK_CONTROL)<0);else SelectSingle(c,index);
+        EnsureSelectedVisible(c); Invalidate(c); return 0;
     }
     case WM_DROPFILES: {
         HDROP drop=reinterpret_cast<HDROP>(wp);
@@ -1582,7 +1789,7 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             c.inSizeMove=false;
             if (app.modalDepth && !--app.modalDepth && app.pendingQuit) PostMessageW(app.controller,WM_CLOSE,0,0);
         }
-        desk::CaptureCardRect(c.state,hwnd); ClampScroll(c); Dirty(); return 0;
+        CommitCardPlacement(c); ClampScroll(c); Dirty(); return 0;
     case WM_SIZE: ClampScroll(c); Invalidate(c); return 0;
     case WM_DPICHANGED: {
         FinishRename(c,true); c.dpi=HIWORD(wp); Fonts(c);
@@ -1621,7 +1828,7 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         c.glass.Destroy();
         desk::RevokeFileDrop(hwnd); DragAcceptFiles(hwnd,FALSE);
-        KillTimer(hwnd,kAnimationTimer); KillTimer(hwnd,kStatusTimer); KillTimer(hwnd,kCaretTimer); return 0;
+        KillTimer(hwnd,kAnimationTimer); KillTimer(hwnd,kStatusTimer); KillTimer(hwnd,kCaretTimer); KillTimer(hwnd,kBoxScrollTimer); return 0;
     case WM_NCDESTROY: c.hwnd=nullptr; SetWindowLongPtrW(hwnd,GWLP_USERDATA,0); break;
     default: break;
     }
@@ -1650,10 +1857,17 @@ Card* CreateCard(desk::CardState state) {
     for (auto& path:card->state.paths) card->items.push_back({nullptr,FallbackLabel(path),0});
     app.cards.reserve(app.cards.size()+1);
     const auto monitors=desk::EnumerateMonitors();
-    RECT rect=desk::ResolveCardRect(card->state,monitors);
+    for (const auto& monitor:monitors) if (desk::MatchesMonitor(monitor,card->state.monitor)) {
+        card->state.monitor=desk::MonitorIdentity(monitor); break;
+    }
+    if(!app.preview && card->state.monitor.empty() && !monitors.empty())card->state.monitor=desk::MonitorIdentity(monitors.front());
+    const auto placement=desk::CardForDisplays(card->state,app.displayLayouts,monitors);
+    if(!app.preview && std::any_of(monitors.begin(),monitors.end(),[&](const desk::MonitorInfo& monitor){return desk::MatchesMonitor(monitor,placement.monitor);}))
+        desk::RememberCardPlacement(app.displayLayouts,placement,monitors);
+    RECT rect=desk::ResolveCardRect(placement,monitors);
     if (!monitors.empty()) {
         card->dpi=monitors.front().dpi;
-        for (const auto& monitor:monitors) if (monitor.device==card->state.monitor) { card->dpi=monitor.dpi; break; }
+        for (const auto& monitor:monitors) if (desk::MatchesMonitor(monitor,placement.monitor)) { card->dpi=monitor.dpi; break; }
     }
     card->placing=true;
     HWND hwnd=CreateWindowExW((app.preview?WS_EX_APPWINDOW:WS_EX_TOOLWINDOW)|WS_EX_LAYERED|WS_EX_NOACTIVATE,kCardClass,card->state.title.c_str(),WS_POPUP|WS_THICKFRAME|WS_CLIPCHILDREN,
@@ -1697,14 +1911,24 @@ void CALLBACK DesktopStructureChanged(HWINEVENTHOOK,DWORD event,HWND window,LONG
 }
 
 void ReflowDisplays() {
+    if (app.sessionLocked) return;
+    if (app.modalDepth) { SetTimer(app.controller,kDisplayTimer,250,nullptr); return; }
     app.displayChanging=true;
     auto monitors=desk::EnumerateMonitors();
+    for (auto& monitor:monitors) if (monitor.identity.empty())
+        for (const auto& previous:app.monitors) if (previous.device==monitor.device) monitor.identity=previous.identity;
+    app.monitors=monitors;
     for (auto& card:app.cards) {
-        RECT rect=desk::ResolveCardRect(card->state,monitors);
+        const auto placement=desk::CardForDisplays(card->state,app.displayLayouts,monitors);
+        RECT rect=desk::ResolveCardRect(placement,monitors);
         card->placing=true; PlaceAtDesktop(card->hwnd,&rect); card->placing=false;
-        desk::CaptureCardRect(card->state,card->hwnd);
+        UINT dpi=monitors.empty()?96:monitors.front().dpi;
+        for(const auto& monitor:monitors)if(desk::MatchesMonitor(monitor,placement.monitor))dpi=monitor.dpi;
+        if(card->dpi!=dpi){card->dpi=dpi;Fonts(*card);ReloadVisuals(*card);}
+        ClampScroll(*card);Invalidate(*card);
     }
     app.displayChanging=false; Dirty();
+    if (app.startupReflows) { --app.startupReflows;SetTimer(app.controller,kDisplayTimer,3000,nullptr); }
 }
 
 LRESULT ControllerMessage(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
@@ -1763,10 +1987,22 @@ LRESULT ControllerMessage(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         else if (wp==kItemsTimer) QueueItemChecks();
         return 0;
     case WM_DISPLAYCHANGE:
-        app.displayChanging=true; KillTimer(hwnd,kSaveTimer); SetTimer(hwnd,kDisplayTimer,500,nullptr); return 0;
+        app.displayChanging=true; KillTimer(hwnd,kSaveTimer); SetTimer(hwnd,kDisplayTimer,1200,nullptr); return 0;
     case WM_SETTINGCHANGE:
-        if (wp==SPI_SETWORKAREA) { app.displayChanging=true; KillTimer(hwnd,kSaveTimer); SetTimer(hwnd,kDisplayTimer,500,nullptr); }
+        if (wp==SPI_SETWORKAREA) { app.displayChanging=true; KillTimer(hwnd,kSaveTimer); SetTimer(hwnd,kDisplayTimer,1200,nullptr); }
         return 0;
+    case WM_WTSSESSION_CHANGE:
+        if (wp==WTS_SESSION_LOCK || wp==WTS_CONSOLE_DISCONNECT || wp==WTS_REMOTE_DISCONNECT) {
+            app.sessionLocked=true;app.displayChanging=true;KillTimer(hwnd,kSaveTimer);KillTimer(hwnd,kDisplayTimer);
+        } else if (wp==WTS_SESSION_UNLOCK || wp==WTS_CONSOLE_CONNECT || wp==WTS_REMOTE_CONNECT) {
+            app.sessionLocked=false;app.displayChanging=true;SetTimer(hwnd,kDisplayTimer,1200,nullptr);
+        }
+        return 0;
+    case WM_POWERBROADCAST:
+        if(wp==PBT_APMRESUMEAUTOMATIC || wp==PBT_APMRESUMESUSPEND) {
+            app.displayChanging=true;SetTimer(hwnd,kDisplayTimer,1500,nullptr);
+        }
+        return TRUE;
     case WM_QUERYENDSESSION:
         if (app.displayChanging) ReflowDisplays();
         Save(); return TRUE;
@@ -1797,10 +2033,11 @@ LRESULT ControllerMessage(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         if (app.foregroundHook) { UnhookWinEvent(app.foregroundHook); app.foregroundHook=nullptr; }
         if (app.layerHook) { UnhookWinEvent(app.layerHook); app.layerHook=nullptr; }
         if (app.selectionHook) { UnhookWindowsHookEx(app.selectionHook); app.selectionHook=nullptr; }
+        if (app.sessionNotifications) { WTSUnRegisterSessionNotification(hwnd);app.sessionNotifications=false; }
         app.itemWatch.Clear();
         for (HWND& guide : app.snapGuides) if (guide) { DestroyWindow(guide); guide=nullptr; }
         if (app.trayAdded) Tray(NIM_DELETE);
-        Save();
+        app.displayChanging=false;Save();
         if (!app.preview) desk::RefreshDesktopMenu(false);
         for (auto& card:app.cards) if (card->hwnd) DestroyWindow(card->hwnd);
         { MSG pending{}; while (PeekMessageW(&pending,nullptr,kVisual,kVisual,PM_REMOVE)) {
@@ -1831,7 +2068,7 @@ void DefaultCards() {
     const wchar_t* titles[]={L"常用",L"项目",L"工具"};
     for (int i=0;i<count;++i) {
         desk::CardState state; state.id=app.nextId++; state.title=titles[i];
-        state.monitor=monitor.device; state.x=margin+i*(width+gap); state.y=margin;
+        state.monitor=desk::MonitorIdentity(monitor); state.x=margin+i*(width+gap); state.y=margin;
         state.width=std::max(228,width); state.height=std::max(190,std::min(480,tall-margin*2));
         state.layout=i==0?desk::Layout::Grid:desk::Layout::List;
         CreateCard(std::move(state));
@@ -1868,6 +2105,8 @@ bool Initialize(HINSTANCE instance) {
     app.taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
     app.controller=CreateWindowExW(WS_EX_TOOLWINDOW,kControllerClass,app.preview?L"MintDesk Preview":L"MintDesk",WS_POPUP,0,0,0,0,nullptr,nullptr,instance,nullptr);
     if (!app.controller) return false;
+    app.monitors=desk::EnumerateMonitors();
+    if(!app.preview)app.sessionNotifications=WTSRegisterSessionNotification(app.controller,NOTIFY_FOR_THIS_SESSION)!=FALSE;
     if (!app.preview) {
         const bool initialized=desk::InitializeDesktopItems();
         const bool restored=RestoreDesktopWithPermission();
@@ -1878,6 +2117,7 @@ bool Initialize(HINSTANCE instance) {
     if (!app.preview && desk::LoadState(stored)) {
         app.nextId=stored.nextId;
         app.opacity=stored.opacity;
+        app.displayLayouts=std::move(stored.displayLayouts);
         for (auto& state:stored.cards) CreateCard(std::move(state));
     }
     if (app.cards.empty()) DefaultCards();
@@ -1892,6 +2132,7 @@ bool Initialize(HINSTANCE instance) {
             for(auto& c:app.cards)Notify(*c,L"桌面快捷方式、自启动或右键未完成配置，请检查目录权限和托盘设置");
     }
     if (!app.preview) desk::RefreshDesktopMenu(true);
+    if (!app.preview) { app.startupReflows=1;SetTimer(app.controller,kDisplayTimer,1500,nullptr); }
     app.foregroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,ForegroundChanged,0,0,WINEVENT_OUTOFCONTEXT);
     app.layerHook=SetWinEventHook(EVENT_OBJECT_CREATE,EVENT_OBJECT_REORDER,nullptr,DesktopStructureChanged,0,0,WINEVENT_OUTOFCONTEXT);
     RequestDesktopRepair();

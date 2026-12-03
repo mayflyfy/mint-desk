@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(MintDesk VERSION 0.9.1 LANGUAGES CXX RC)
+project(MintDesk VERSION 0.10.0 LANGUAGES CXX RC)
 
 if(NOT WIN32)
     message(FATAL_ERROR "MintDesk builds for Windows only.")
@@ -30,7 +30,7 @@ target_compile_definitions(MintDesk PRIVATE
 )
 target_include_directories(MintDesk PRIVATE assets)
 target_link_libraries(MintDesk PRIVATE
-    comctl32 shell32 ole32 uuid shlwapi advapi32 dwmapi gdi32 user32 comdlg32 msimg32
+    wtsapi32 comctl32 shell32 ole32 uuid shlwapi advapi32 dwmapi gdi32 user32 comdlg32 msimg32
 )
 
 if(MSVC)

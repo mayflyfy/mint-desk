@@ -3,18 +3,25 @@
 // to an explicit temporary directory and desktop-menu refreshes intercepted.
 #include "../src/state.h"
 #include "../src/desktop_menu.h"
+#include "../src/shell_items.h"
 namespace desk {
 bool SaveUiTestState(const AppState&);
 bool RefreshUiTestDesktopMenu(bool);
+std::vector<MonitorInfo> EnumerateUiTestMonitors();
+ContextMenuResult ShowUiTestFileContextMenu(HWND,const std::vector<std::wstring>&,POINT,bool (*)(void*)=nullptr,void* =nullptr);
 }
 namespace {
 BOOL UiTestCursor(LPPOINT);
 SHORT UiTestAsyncKey(int);
+SHORT UiTestKey(int);
 }
 #define SaveState SaveUiTestState
 #define RefreshDesktopMenu RefreshUiTestDesktopMenu
 #define GetCursorPos UiTestCursor
 #define GetAsyncKeyState UiTestAsyncKey
+#define GetKeyState UiTestKey
+#define EnumerateMonitors EnumerateUiTestMonitors
+#define ShowFileContextMenu ShowUiTestFileContextMenu
 #define wWinMain MintDeskAppEntry
 #include "../src/main.cpp"
 #undef wWinMain
@@ -22,6 +29,9 @@ SHORT UiTestAsyncKey(int);
 #undef SaveState
 #undef GetCursorPos
 #undef GetAsyncKeyState
+#undef GetKeyState
+#undef EnumerateMonitors
+#undef ShowFileContextMenu
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +41,15 @@ namespace {
 std::wstring uiTestStateDirectory;
 unsigned uiTestSaveCalls = 0, uiTestMenuRefreshCalls = 0;
 bool uiTestPointerInjected=false;
+bool uiTestKeysInjected=false,uiTestMonitorsInjected=false,uiTestNativeMenuInjected=false;
+DWORD uiTestModifiers=0;
+std::vector<desk::MonitorInfo> uiTestMonitors;
+std::vector<std::wstring> uiTestNativeMenuPaths;
+desk::ContextMenuResult uiTestNativeMenuResult=desk::ContextMenuResult::Cancelled;
+SHORT UiTestKey(int key) {
+    if(uiTestKeysInjected)return ((key==VK_CONTROL&&(uiTestModifiers&MK_CONTROL)) || (key==VK_SHIFT&&(uiTestModifiers&MK_SHIFT)))?static_cast<SHORT>(0x8000):0;
+    return ::GetKeyState(key);
+}
 POINT uiTestPointer{};
 BOOL UiTestCursor(LPPOINT point) {
     if(uiTestPointerInjected){*point=uiTestPointer;return TRUE;}
@@ -42,6 +61,11 @@ SHORT UiTestAsyncKey(int key) {
 }
 }
 namespace desk {
+std::vector<MonitorInfo> EnumerateUiTestMonitors(){return uiTestMonitorsInjected?uiTestMonitors:EnumerateMonitors();}
+ContextMenuResult ShowUiTestFileContextMenu(HWND owner,const std::vector<std::wstring>& paths,POINT point,bool (*before)(void*),void* context) {
+    if(uiTestNativeMenuInjected){uiTestNativeMenuPaths=paths;return uiTestNativeMenuResult;}
+    return ShowFileContextMenu(owner,paths,point,before,context);
+}
 bool SaveUiTestState(const AppState& state) {
     ++uiTestSaveCalls;
     return !uiTestStateDirectory.empty() &&
@@ -902,10 +926,10 @@ void TestDpiAndDisplay(Card& card) {
     SendMessageW(app.controller, WM_TIMER, kDisplayTimer, 0);
     RECT current = WindowRect(card.hwnd);
     const auto monitors = desk::EnumerateMonitors();
-    CheckUi(!app.displayChanging && !monitors.empty() && card.state.monitor == monitors.front().device &&
+    CheckUi(!app.displayChanging && !monitors.empty() && card.state.monitor == L"MintDesk-disconnected-test-monitor" &&
         current.left >= monitors.front().work.left && current.top >= monitors.front().work.top &&
         current.right <= monitors.front().work.right && current.bottom <= monitors.front().work.bottom,
-        "display reflow recovers disconnected monitor and persists reachable geometry");
+        "display reflow remains reachable without overwriting disconnected monitor preference");
     SendMessageW(app.controller, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
     CheckUi(app.displayChanging, "work-area change schedules display reflow");
     SendMessageW(app.controller, WM_TIMER, kDisplayTimer, 0);
@@ -1529,6 +1553,138 @@ void TestVisualOwnership(Card& card) {
     CheckUi(!card.status.empty(), "failed action result updates card without launching anything");
 }
 
+bool SavePreviewPng(HBITMAP image,const std::wstring& path);
+void TestBoxSelectionAndNativeMenus(const Fixture& fixture) {
+    for(auto layout:{desk::Layout::Grid,desk::Layout::List}) {
+        desk::CardState state;state.id=app.nextId++;state.title=L"box fixture";state.layout=layout;state.height=330;state.width=382;
+        state.paths={fixture.original,fixture.directory+L"\\second.docx",fixture.directory+L"\\third.pdf",
+            fixture.directory+L"\\fourth.xlsx",fixture.directory+L"\\fifth.txt",fixture.directory+L"\\sixth.zip"};
+        Card* card=CreateCard(state);CheckUi(card!=nullptr,"create isolated marquee selection card");if(!card)continue;
+        const RECT area=ContentRect(*card);
+        const POINT from{area.right-2,area.bottom-2},to{area.left+1,area.top+1};
+        const auto before=SurfaceRegion(*card,area);
+        SendMessageW(card->hwnd,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(from.x,from.y));
+        SendMessageW(card->hwnd,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(to.x,to.y));
+        CheckUi(card->boxSelecting&&SelectedReferences(*card)==state.paths&&SurfaceRegion(*card,area)!=before,
+            "reverse rectangle drag visibly selects all intersecting grid/list entries");
+        if(layout==desk::Layout::Grid) {
+            RECT client{};GetClientRect(card->hwnd,&client);
+            HDC screen=GetDC(nullptr),canvas=CreateCompatibleDC(screen);
+            HBITMAP image=CreateCompatibleBitmap(screen,Width(client),Height(client));ReleaseDC(nullptr,screen);
+            if(canvas&&image) {
+                auto previous=SelectObject(canvas,image);Fill(canvas,client,RGB(20,24,30));Paint(*card,canvas);
+                CheckUi(SavePreviewPng(image,L"build\\ui-box-selection.png"),"export actual marquee rendering for visual inspection");
+                SelectObject(canvas,previous);
+            }
+            if(image)DeleteObject(image);
+            if(canvas)DeleteDC(canvas);
+        }
+        SendMessageW(card->hwnd,WM_LBUTTONUP,0,MAKELPARAM(to.x,to.y));
+        CheckUi(!card->boxSelecting&&GetCapture()!=card->hwnd&&SelectedReferences(*card).size()==6,
+            "marquee release keeps its selected entries and releases pointer capture");
+        auto click=[&](int index,DWORD keys) {
+            const RECT row=ItemRect(*card,index);const POINT p{(row.left+row.right)/2,(row.top+row.bottom)/2};
+            SendMessageW(card->hwnd,WM_LBUTTONDOWN,keys|MK_LBUTTON,MAKELPARAM(p.x,p.y));
+            SendMessageW(card->hwnd,WM_LBUTTONUP,keys,MAKELPARAM(p.x,p.y));
+        };
+        click(1,MK_CONTROL);
+        CheckUi(!ItemSelected(*card,1)&&SelectedReferences(*card).size()==5,"Ctrl click subtracts one selected entry");
+        click(4,MK_SHIFT);
+        CheckUi(SelectedReferences(*card).size()==4&&ItemSelected(*card,1)&&ItemSelected(*card,4),"Shift click selects a contiguous range");
+        uiTestKeysInjected=true;uiTestModifiers=MK_CONTROL;
+        SendMessageW(card->hwnd,WM_KEYDOWN,L'A',0);uiTestKeysInjected=false;uiTestModifiers=0;
+        CheckUi(SelectedReferences(*card).size()==6,"Ctrl+A selects every card entry");
+        ReloadVisuals(*card);
+        CheckUi(SelectedReferences(*card).size()==6,"icon refresh retains every selected item across layout/DPI changes");
+        uiTestNativeMenuInjected=true;uiTestNativeMenuResult=desk::ContextMenuResult::Cancelled;
+        RECT row=ItemRect(*card,2);POINT at{row.left+12,row.top+8};ClientToScreen(card->hwnd,&at);
+        SendMessageW(card->hwnd,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(card->hwnd),MAKELPARAM(at.x,at.y));
+        CheckUi(uiTestNativeMenuPaths==state.paths&&SelectedReferences(*card).size()==6,"right click passes the complete existing selection to the native Shell menu");
+        uiTestNativeMenuInjected=false;
+        SendMessageW(card->hwnd,WM_KEYDOWN,VK_ESCAPE,0);
+        CheckUi(SelectedReferences(*card).empty(),"Escape clears primary and group highlights");
+        SendMessageW(card->hwnd,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(from.x,from.y));
+        SendMessageW(card->hwnd,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(to.x,to.y));
+        SendMessageW(card->hwnd,WM_CAPTURECHANGED,0,0);
+        CheckUi(!card->boxSelecting&&!card->boxPending&&!KillTimer(card->hwnd,kBoxScrollTimer),"capture loss clears marquee and its temporary scroll timer");
+        SendMessageW(card->hwnd,WM_KEYDOWN,VK_DELETE,0);
+        CheckUi(card->state.paths.empty()&&fixture.originalExists(),"Delete removes all selected references while preserving the original file");
+        HandleCommand(card,RemoveCard);
+    }
+}
+
+void TestGroupTransfers(const Fixture& fixture) {
+    desk::CardState state;state.id=app.nextId++;state.title=L"group source";
+    for(int i=0;i<6;++i)state.paths.push_back(fixture.directory+L"\\group-"+std::to_wstring(i)+L".txt");
+    const auto original=state.paths;Card* source=CreateCard(state);
+    state.id=app.nextId++;state.paths.clear();Card* target=CreateCard(state);
+    CheckUi(source&&target,"create group transfer cards");if(!source||!target)return;
+    const std::vector<std::wstring> group{original[1],original[3],original[4]};
+    {
+        CardDragScope drag(*source,group);
+        CheckUi(ActiveDragSource(group)==source,"group drag identifies the source from every exported path");
+        CheckUi(MoveSelectionBetweenCards(*source,*target,group,false,-1),"move selected group to another card");
+    }
+    CheckUi(source->state.paths==std::vector<std::wstring>{original[0],original[2],original[5]}&&target->state.paths==group&&SelectedReferences(*target)==group,
+        "group move preserves relative order and selects every destination entry");
+    CheckUi(MoveSelectionBetweenCards(*target,*source,group,true,-1)&&target->state.paths==group,"Ctrl group drag copies references without removing the originals");
+    CheckUi(MoveSelectionBetweenCards(*source,*source,group,false,0)&&
+        std::equal(group.begin(),group.end(),source->state.paths.begin()),"same-card group reorder retains internal order");
+    state.id=app.nextId++;state.paths.clear();for(size_t i=0;i<kMaxItems;++i)state.paths.push_back(fixture.directory+L"\\full-"+std::to_wstring(i)+L".txt");
+    Card* full=CreateCard(state);const auto preserved=source->state.paths;
+    CheckUi(full&&!MoveSelectionBetweenCards(*source,*full,group,false,-1)&&source->state.paths==preserved,
+        "full-card group rejection leaves every source entry intact");
+    if(full)HandleCommand(full,RemoveCard);
+    HandleCommand(source,RemoveCard);HandleCommand(target,RemoveCard);
+}
+
+void TestDisplayProfilesAndSessionRecovery(const Fixture& fixture) {
+    const auto real=desk::EnumerateMonitors();if(real.empty())return;
+    const auto savedMonitors=app.monitors;const auto savedLayouts=app.displayLayouts;
+    const RECT work=real.front().work;
+    uiTestMonitors={{L"DISPLAY1",work,96,L"fixture-display-a"},
+        {L"DISPLAY2",{work.right+100,work.top,work.right+1700,work.top+1000},96,L"fixture-display-b"}};
+    const auto dual=uiTestMonitors;uiTestMonitorsInjected=true;app.monitors=dual;
+    desk::CardState state;state.id=app.nextId++;state.title=L"display recovery fixture";
+    state.monitor=L"fixture-display-b";state.x=64;state.y=80;state.width=340;state.height=420;
+    Card* card=CreateCard(state);CheckUi(card!=nullptr,"create simulated dual-monitor card");
+    if(card) {
+        desk::RememberCardPlacement(app.displayLayouts,card->state,dual);
+        uiTestMonitors={dual[0]};
+        SendMessageW(app.controller,WM_DISPLAYCHANGE,0,0);
+        PositionForTest(*card,{work.left+9,work.top+7,work.left+349,work.top+427});
+        SendMessageW(app.controller,WM_TIMER,kDisplayTimer,0);
+        CheckUi(card->state.monitor==L"fixture-display-b"&&card->state.x==64&&WindowRect(card->hwnd).left==work.left+64,
+            "disconnect fallback remains visible without replacing the original monitor preference");
+        card->state.monitor=L"fixture-display-a";card->state.x=15;card->state.y=35;
+        desk::RememberCardPlacement(app.displayLayouts,card->state,uiTestMonitors);
+        uiTestMonitors=dual;uiTestMonitors[0].device=L"DISPLAY2";uiTestMonitors[1].device=L"DISPLAY1";
+        ReflowDisplays();const RECT expected=desk::ResolveCardRect(state,uiTestMonitors);
+        CheckUi(EqualRect(WindowRect(card->hwnd),expected),"reconnection restores the dual-screen profile after DISPLAYn names swap");
+        SendMessageW(app.controller,WM_WTSSESSION_CHANGE,WTS_SESSION_LOCK,0);
+        PositionForTest(*card,{work.left+8,work.top+8,work.left+348,work.top+428});
+        const auto count=uiTestSaveCalls;app.preview=false;SendMessageW(app.controller,WM_TIMER,kSaveTimer,0);app.preview=true;
+        CheckUi(app.sessionLocked&&app.displayChanging&&uiTestSaveCalls==count,"lock-screen geometry cannot be captured or persisted");
+        SendMessageW(app.controller,WM_WTSSESSION_CHANGE,WTS_SESSION_UNLOCK,0);
+        SendMessageW(app.controller,WM_TIMER,kDisplayTimer,0);
+        CheckUi(!app.sessionLocked&&!app.displayChanging&&EqualRect(WindowRect(card->hwnd),expected),"unlock restores saved positions after the display settle timer");
+        SendMessageW(app.controller,WM_POWERBROADCAST,PBT_APMRESUMEAUTOMATIC,0);
+        SendMessageW(app.controller,WM_TIMER,kDisplayTimer,0);
+        CheckUi(EqualRect(WindowRect(card->hwnd),expected),"resume uses the same saved profile without adopting transient coordinates");
+        const auto data=fixture.directory+L"\\display-state";uiTestStateDirectory=data;
+        PositionForTest(*card,{work.left+25,work.top+25,work.left+365,work.top+445});
+        app.preview=false;Save();app.preview=true;uiTestStateDirectory.clear();
+        desk::AppState loaded;
+        CheckUi(desk::testing::LoadStateFromDirectory(data,loaded)&&!loaded.displayLayouts.empty()&&
+            std::any_of(loaded.cards.begin(),loaded.cards.end(),[&](const desk::CardState& value){return value.id==state.id&&value.monitor==L"fixture-display-a"&&value.x==15;}),
+            "saving cached layout never captures unsolicited native window repositioning");
+        DeleteFileW((data+L"\\state.dat").c_str());DeleteFileW((data+L"\\state.backup.dat").c_str());RemoveDirectoryW(data.c_str());
+        HandleCommand(card,RemoveCard);
+    }
+    uiTestMonitorsInjected=false;app.monitors=savedMonitors;app.displayLayouts=savedLayouts;
+    app.sessionLocked=false;app.displayChanging=false;KillTimer(app.controller,kDisplayTimer);ReflowDisplays();
+}
+
 void TestAutomaticItemCleanup(const Fixture& fixture) {
     const auto programDirectory=fixture.directory+L"\\fictional-install";
     const auto target=programDirectory+L"\\fictional-app.exe";
@@ -1567,7 +1723,7 @@ void TestAutomaticItemCleanup(const Fixture& fixture) {
             CheckUi(waitFor([&]{return !first->items[0].watchDirectories.empty();}),
                 "worker registers watches for both shortcut and install directory");
             CheckUi(MoveBetweenCards(*first,*second,shortcut,true),"copy reference with its watches to another card");
-            first->selected=1;
+            first->selected=1;first->selectionAnchor=1;
             const auto keptToken=first->items[1].token;
             // The result of an in-flight check must not mutate a modal drag.
             {
@@ -1593,10 +1749,10 @@ void TestAutomaticItemCleanup(const Fixture& fixture) {
             first->state.paths.insert(first->state.paths.begin(),shortcut);
             HICON removedIcon=TestIcon();
             first->items.insert(first->items.begin(),{removedIcon,L"stale fixture",app.nextToken++});
-            first->selected=1;
+            first->selected=1;first->selectionAnchor=1;
             VisualResult missing;missing.inspected=true;missing.status.missing=true;
             ApplyItemStatus(*first,0,missing);
-            CheckUi(first->selected==0&&first->items[0].token==keptToken&&!IconAlive(removedIcon),
+            CheckUi(first->selected==0&&first->selectionAnchor==0&&first->items[0].token==keptToken&&!IconAlive(removedIcon),
                 "removing an earlier stale row retains selection identity and frees its icon");
             CheckUi(GetFileAttributesW(shortcut.c_str())!=INVALID_FILE_ATTRIBUTES,
                 "cleanup never deletes the original shortcut file");
@@ -1978,6 +2134,9 @@ int wmain() {
                 TestControllerCommands();
                 TestVisualOwnership(card);
                 TestAutomaticItemCleanup(fixture);
+                TestBoxSelectionAndNativeMenus(fixture);
+                TestGroupTransfers(fixture);
+                TestDisplayProfilesAndSessionRecovery(fixture);
                 ExportRenderedPreview();
                 TestCloseRestoreFailureKeepsInstance(fixture);
                 const bool retainedOriginal = app.controller && IsWindow(app.controller) &&

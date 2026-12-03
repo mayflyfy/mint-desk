@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0 — 2026-12-03
+
+- Identify physical displays independently of changing DISPLAYn names and preserve separate single/multiple-monitor placements.
+- Keep temporary disconnected-display and lock-screen window positions out of saved layouts; restore after reconnect, unlock and resume.
+- Migrate v1/v2 layouts to bounded v3 display profiles without changing card contents.
+- Add left-button rectangle selection, Ctrl/Shift selection, Ctrl+A, ordered group dragging/copying and batch reference removal.
+- Show native Shell file context menus, including installed extensions and native file rename, with a separate remove-reference command.
+- Keep multi-selection intact across icon refreshes, DPI changes and stale-entry cleanup; allow focused native test suites.
+
 ## 0.9.1 — 2026-11-08
 
 - Restore the icon that follows card-to-card drags by accepting the Shell helper's private stream context as well as its image bits.

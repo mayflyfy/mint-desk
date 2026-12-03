@@ -22,6 +22,8 @@ cmake --build build-msvc --config Release
 
 Builds statically link the C++ runtime and import only Windows system DLLs. MinGW output is `dist/MintDesk.exe`.
 
+For focused follow-up verification use `tests/run-tests.ps1 -Suite ui_tests` (or pass an array from PowerShell). Run the affected suites together; broaden to the full batch when state formats, shared contracts or release conditions change.
+
 ## Screenshots and releases
 
 ```powershell

@@ -34,17 +34,35 @@ struct AppState {
     // Icons and text remain fully opaque.
     BYTE opacity = 0;
     std::vector<CardState> cards;
+    struct Placement {
+        uint32_t cardId = 0;
+        std::wstring monitor;
+        int x = 0, y = 0, width = 340, height = 420;
+    };
+    struct DisplayLayout {
+        std::wstring topology;
+        std::vector<Placement> placements;
+    };
+    std::vector<DisplayLayout> displayLayouts;
 };
 
 struct MonitorInfo {
     std::wstring device;
     RECT work{};
     UINT dpi = 96;
+    std::wstring identity{};
 };
 
 std::vector<MonitorInfo> EnumerateMonitors();
 RECT ResolveCardRect(const CardState&, const std::vector<MonitorInfo>&);
 void CaptureCardRect(CardState&, HWND);
+const std::wstring& MonitorIdentity(const MonitorInfo&);
+bool MatchesMonitor(const MonitorInfo&, const std::wstring&);
+std::wstring DisplayTopology(const std::vector<MonitorInfo>&);
+CardState CardForDisplays(const CardState&, const std::vector<AppState::DisplayLayout>&,
+                          const std::vector<MonitorInfo>&);
+void RememberCardPlacement(std::vector<AppState::DisplayLayout>&, const CardState&,
+                           const std::vector<MonitorInfo>&);
 std::wstring DataDirectory();
 bool LoadState(AppState&);
 bool SaveState(const AppState&);

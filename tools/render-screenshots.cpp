@@ -146,14 +146,17 @@ int wmain(int argc, wchar_t** argv) {
             DrawCard(canvas, *projects, 956, 145) && DrawCard(canvas, *media, 44, 476) && DrawCard(canvas, *reading, 500, 476) &&
             DrawCard(canvas, *pinned, 956, 476) && DrawCard(canvas, *collapsed, 44, 807); };
         Background(canvas, L"薄荷桌面助手  /  MintDesk", L"真实 Windows 图标 · 文档、应用与文件夹，一眼找到 · 原生界面示例");
+        const RECT first=ItemRect(*documents,0),third=ItemRect(*documents,2);
+        documents->boxStart={first.left+2,first.top+2};documents->boxSelecting=true;
+        UpdateBoxSelection(*documents,{third.right-2,third.bottom-2});
         okay = scene();
         Caption(canvas, L"网格 / 列表切换   ·   锁定位置   ·   收起展开   ·   自由缩放", {506, 806, 1396, 849}, 18, kText);
-        Caption(canvas, L"拖入整理  ·  拖动排序  ·  跨卡片移动 / Ctrl 复制  ·  双击打开 / 右键定位", {46, 879, 1396, 909}, 18, kText);
-        Caption(canvas, L"边缘吸附与对齐线  ·  多屏适配  ·  自动保存布局  ·  桌面原项隐藏 / 退出恢复", {46, 917, 1396, 947}, 17, kMuted);
-        Caption(canvas, L"开机启动  /  桌面右键  /  背景透明度可选     ·     v0.9.1  Windows x64  ·  MIT", {46, 954, 1396, 980}, 16, kMuted);
+        Caption(canvas, L"左键框选 / Ctrl 多选 / Shift 连选  ·  批量拖动与复制  ·  文件原生右键菜单", {46, 879, 1396, 909}, 18, kText);
+        Caption(canvas, L"边缘吸附与对齐线  ·  单双屏独立布局  ·  解锁 / 唤醒恢复位置  ·  桌面原项隐藏 / 退出恢复", {46, 917, 1396, 947}, 17, kMuted);
+        Caption(canvas, L"开机启动  /  桌面右键  /  背景透明度可选     ·     v0.10.0  Windows x64  ·  MIT", {46, 954, 1396, 980}, 16, kMuted);
         okay = SaveImage(image, std::wstring(argv[1]) + L"\\overview.png") && okay;
         Background(canvas, L"拖动即可整理 · 入口与原文件分开管理", L"拖动时显示真实图标，插入线提示排序位置；跨卡片移动，按住 Ctrl 保留源入口。");
-        documents->selected = 2; documents->draggingOut = true; documents->dropHovered = true;
+        documents->boxSelecting=false;SelectSingle(*documents,2);documents->draggingOut = true;documents->dropHovered = true;
         app.dragSourceId = documents->state.id;
         const RECT slot = ItemRect(*documents, 4); documents->dropPoint = {slot.left + 2, slot.top + 2}; projects->dropHovered = true;
         okay = scene() && okay;

@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 
 #include <string>
 #include <vector>
@@ -47,6 +48,16 @@ ShellVisual LoadShellVisual(const std::wstring& path, int pixelSize);
 bool OpenItem(HWND owner, const std::wstring& path);
 bool RevealItem(HWND owner, const std::wstring& path);
 bool ShowItemProperties(HWND owner, const std::wstring& path);
+enum class ContextMenuResult { Unavailable, Cancelled, Invoked, RemoveReference, Rename };
+// The caller's UI thread must be OLE initialized. File operations belong to the
+// native Shell; removing a card reference is a separate, clearly named command.
+ContextMenuResult ShowFileContextMenu(HWND owner, const std::vector<std::wstring>& paths, POINT screenPoint,
+    bool (*beforeInvoke)(void*) = nullptr, void* context = nullptr);
+std::wstring PromptFileName(HWND owner, const std::wstring& currentName);
+bool RenameFileItem(HWND owner, const std::wstring& path, const std::wstring& newName);
+namespace testing {
+IContextMenu* CreateFileContextMenu(HWND owner, const std::vector<std::wstring>& paths);
+}
 
 // Opens a deliberate native picker. folders=false accepts files of any type.
 std::vector<std::wstring> PickItems(HWND owner, bool folders);

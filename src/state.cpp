@@ -3,13 +3,14 @@
 #include <shlobj.h>
 #include <algorithm>
 #include <cstring>
+#include <cwctype>
 #include <limits>
 #include <set>
 
 namespace desk {
 namespace {
 
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;
 constexpr size_t kHeaderSize = 20;
 constexpr size_t kMaxFileSize = 16 * 1024 * 1024;
 constexpr uint32_t kMaxCards = 256;
@@ -72,7 +73,7 @@ bool Validate(const AppState& state, uint32_t version = kVersion) {
     if (!state.nextId || state.cards.size() > kMaxCards) return false;
     std::set<uint32_t> ids;
     size_t totalPaths = 0;
-    size_t encodedSize = kHeaderSize + 12;
+    size_t encodedSize = kHeaderSize + 12 + (version >= 3 ? 4 : 0);
     for (const auto& card : state.cards) {
         if (!card.id || card.id >= state.nextId || !ids.insert(card.id).second ||
             !ValidText(card.title, kMaxLabelLength) ||
@@ -90,6 +91,22 @@ bool Validate(const AppState& state, uint32_t version = kVersion) {
             if (path.empty() || !ValidText(path, kMaxPathLength)) return false;
             encodedSize += 4 + 2 * path.size();
             if (encodedSize > kMaxFileSize) return false;
+        }
+        if (encodedSize > kMaxFileSize) return false;
+    }
+    if (state.displayLayouts.size() > 16) return false;
+    std::set<std::wstring> topologies;
+    for (const auto& layout : state.displayLayouts) {
+        if (layout.topology.empty() || !ValidText(layout.topology, 8192) ||
+            !topologies.insert(layout.topology).second || layout.placements.size() > kMaxCards) return false;
+        encodedSize += 8 + 2 * layout.topology.size();
+        std::set<uint32_t> placed;
+        for (const auto& placement : layout.placements) {
+            if (!placement.cardId || placement.cardId >= state.nextId ||
+                !placed.insert(placement.cardId).second || !ValidText(placement.monitor, kMaxLabelLength) ||
+                placement.width < 1 || placement.width > 32768 || placement.height < 1 || placement.height > 32768 ||
+                placement.x < -1000000 || placement.x > 1000000 || placement.y < -1000000 || placement.y > 1000000) return false;
+            encodedSize += 24 + 2 * placement.monitor.size();
         }
         if (encodedSize > kMaxFileSize) return false;
     }
@@ -178,6 +195,16 @@ bool Encode(const AppState& state, std::vector<unsigned char>& output) {
         for (const auto& path : card.paths) PutText(payload, path);
         if (payload.size() > kMaxFileSize - kHeaderSize) return false;
     }
+    Put32(payload, static_cast<uint32_t>(state.displayLayouts.size()));
+    for (const auto& layout : state.displayLayouts) {
+        PutText(payload, layout.topology);
+        Put32(payload, static_cast<uint32_t>(layout.placements.size()));
+        for (const auto& placement : layout.placements) {
+            Put32(payload, placement.cardId); PutText(payload, placement.monitor);
+            for (int value : {placement.x, placement.y, placement.width, placement.height})
+                Put32(payload, static_cast<uint32_t>(value));
+        }
+    }
     output.assign(kMagic, kMagic + sizeof(kMagic));
     Put32(output, kVersion);
     Put32(output, static_cast<uint32_t>(payload.size()));
@@ -192,7 +219,7 @@ bool Decode(const std::vector<unsigned char>& bytes, AppState& state) {
     Reader header(bytes.data() + 8, 12);
     uint32_t version, size, checksum;
     if (!header.u32(version) || !header.u32(size) || !header.u32(checksum) ||
-        (version != 1 && version != kVersion) || size != bytes.size() - kHeaderSize ||
+        (version < 1 || version > kVersion) || size != bytes.size() - kHeaderSize ||
         checksum != Checksum(bytes.data() + kHeaderSize, size)) return false;
     Reader reader(bytes.data() + kHeaderSize, size);
     AppState parsed;
@@ -226,6 +253,22 @@ bool Decode(const std::vector<unsigned char>& bytes, AppState& state) {
             card.paths.push_back(std::move(path));
         }
         parsed.cards.push_back(std::move(card));
+    }
+    if (version >= 3) {
+        uint32_t layouts = 0;
+        if (!reader.u32(layouts) || layouts > 16) return false;
+        for (uint32_t i = 0; i < layouts; ++i) {
+            AppState::DisplayLayout layout; uint32_t placements = 0;
+            if (!reader.text(layout.topology, 8192) || !reader.u32(placements) || placements > kMaxCards) return false;
+            for (uint32_t j = 0; j < placements; ++j) {
+                AppState::Placement placement;
+                if (!reader.u32(placement.cardId) || !reader.text(placement.monitor, kMaxLabelLength) ||
+                    !reader.integer(placement.x) || !reader.integer(placement.y) ||
+                    !reader.integer(placement.width) || !reader.integer(placement.height)) return false;
+                layout.placements.push_back(std::move(placement));
+            }
+            parsed.displayLayouts.push_back(std::move(layout));
+        }
     }
     if (!reader.done() || !Validate(parsed, version)) return false;
     state = std::move(parsed);
@@ -384,14 +427,80 @@ std::vector<MonitorInfo> EnumerateMonitors() {
                 std::max(1, GetSystemMetrics(SM_CYSCREEN))};
         result.push_back(MonitorInfo{L"", work, 96});
     }
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        UINT32 pathsCount = 0, modesCount = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathsCount, &modesCount) != ERROR_SUCCESS ||
+            pathsCount > 256 || modesCount > 1024) break;
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathsCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modesCount);
+        const LONG status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathsCount, paths.data(), &modesCount, modes.data(), nullptr);
+        if (status == ERROR_INSUFFICIENT_BUFFER) continue;
+        if (status != ERROR_SUCCESS) break;
+        for (UINT32 i = 0; i < pathsCount; ++i) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+            source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source), paths[i].sourceInfo.adapterId, paths[i].sourceInfo.id};
+            DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
+            target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target), paths[i].targetInfo.adapterId, paths[i].targetInfo.id};
+            if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
+                DisplayConfigGetDeviceInfo(&target.header) != ERROR_SUCCESS || !target.monitorDevicePath[0]) continue;
+            for (auto& monitor : result) if (!_wcsicmp(monitor.device.c_str(), source.viewGdiDeviceName)) {
+                std::wstring identity = target.monitorDevicePath;
+                std::transform(identity.begin(), identity.end(), identity.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+                if (monitor.identity.empty() || identity < monitor.identity) monitor.identity = std::move(identity);
+            }
+        }
+        break;
+    }
     return result;
+}
+
+const std::wstring& MonitorIdentity(const MonitorInfo& monitor) { return monitor.identity.empty() ? monitor.device : monitor.identity; }
+bool MatchesMonitor(const MonitorInfo& monitor, const std::wstring& name) {
+    return !name.empty() && (!_wcsicmp(MonitorIdentity(monitor).c_str(), name.c_str()) || !_wcsicmp(monitor.device.c_str(), name.c_str()));
+}
+std::wstring DisplayTopology(const std::vector<MonitorInfo>& monitors) {
+    std::vector<std::wstring> identities;
+    for (const auto& monitor : monitors) {
+        auto value = MonitorIdentity(monitor);
+        std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+        identities.push_back(std::move(value));
+    }
+    std::sort(identities.begin(), identities.end());
+    std::wstring topology;
+    for (const auto& identity : identities) topology += std::to_wstring(identity.size()) + L":" + identity + L";";
+    return topology;
+}
+CardState CardForDisplays(const CardState& card, const std::vector<AppState::DisplayLayout>& layouts,
+                          const std::vector<MonitorInfo>& monitors) {
+    CardState result = card;
+    const auto topology = DisplayTopology(monitors);
+    for (const auto& layout : layouts) if (layout.topology == topology)
+        for (const auto& placement : layout.placements) if (placement.cardId == card.id) {
+            result.monitor = placement.monitor; result.x = placement.x; result.y = placement.y;
+            result.width = placement.width; result.height = placement.height;
+            return result;
+        }
+    return result;
+}
+void RememberCardPlacement(std::vector<AppState::DisplayLayout>& layouts, const CardState& card,
+                           const std::vector<MonitorInfo>& monitors) {
+    const auto topology = DisplayTopology(monitors);
+    auto layout = std::find_if(layouts.begin(), layouts.end(), [&](const AppState::DisplayLayout& entry) { return entry.topology == topology; });
+    if (layout == layouts.end()) {
+        if (layouts.size() >= 16) layouts.erase(layouts.begin());
+        layouts.push_back({topology, {}}); layout = layouts.end() - 1;
+    }
+    auto placement = std::find_if(layout->placements.begin(), layout->placements.end(), [&](const AppState::Placement& entry) { return entry.cardId == card.id; });
+    AppState::Placement value{card.id, card.monitor, card.x, card.y, card.width, card.height};
+    if (placement == layout->placements.end()) layout->placements.push_back(std::move(value));
+    else *placement = std::move(value);
 }
 
 RECT ResolveCardRect(const CardState& card, const std::vector<MonitorInfo>& monitors) {
     MonitorInfo fallback{L"", RECT{0, 0, 1920, 1080}, 96};
     const MonitorInfo* monitor = monitors.empty() ? &fallback : &monitors.front();
     for (const auto& candidate : monitors) {
-        if (candidate.device == card.monitor) { monitor = &candidate; break; }
+        if (MatchesMonitor(candidate, card.monitor)) { monitor = &candidate; break; }
     }
     const UINT dpi = monitor->dpi >= 48 && monitor->dpi <= 768 ? monitor->dpi : 96;
     const int availableWidth = std::max(1L, monitor->work.right - monitor->work.left);
@@ -415,6 +524,9 @@ void CaptureCardRect(CardState& card, HWND window) {
     if (!GetMonitorInfoW(monitor, &info)) return;
     const UINT dpi = MonitorDpi(monitor);
     card.monitor = info.szDevice;
+    for (const auto& candidate : EnumerateMonitors()) if (!_wcsicmp(candidate.device.c_str(), info.szDevice)) {
+        card.monitor = MonitorIdentity(candidate); break;
+    }
     card.x = PixelsToDip(rect.left - info.rcWork.left, dpi);
     card.y = PixelsToDip(rect.top - info.rcWork.top, dpi);
     card.width = std::max(1, PixelsToDip(rect.right - rect.left, dpi));

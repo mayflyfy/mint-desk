@@ -332,7 +332,7 @@ struct StoredMedium {
 
 class FileReferenceData final : public IDataObject {
 public:
-    explicit FileReferenceData(const std::wstring& path) : path_(path) {}
+    explicit FileReferenceData(const std::vector<std::wstring>& paths) : paths_(paths) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
         if (!result) return E_POINTER;
         *result = nullptr;
@@ -354,7 +354,10 @@ public:
         if (FAILED(supported)) return supported;
         HGLOBAL memory = nullptr;
         if (format->cfFormat == CF_HDROP) {
-            const SIZE_T bytes = sizeof(DROPFILES) + (path_.size() + 2) * sizeof(wchar_t);
+            SIZE_T characters=1;
+            for(const auto& path:paths_)characters+=path.size()+1;
+            const SIZE_T bytes = sizeof(DROPFILES) + characters * sizeof(wchar_t);
+            if(bytes>kMaximumDropBytes)return E_OUTOFMEMORY;
             memory = GlobalAlloc(GHND, bytes);
             if (!memory) return E_OUTOFMEMORY;
             BYTE* raw = static_cast<BYTE*>(GlobalLock(memory));
@@ -362,8 +365,8 @@ public:
             auto* header = reinterpret_cast<DROPFILES*>(raw);
             header->pFiles = sizeof(DROPFILES);
             header->fWide = TRUE;
-            std::memcpy(raw + sizeof(DROPFILES), path_.c_str(),
-                        (path_.size() + 1) * sizeof(wchar_t));
+            auto* next=reinterpret_cast<wchar_t*>(raw+sizeof(DROPFILES));
+            for(const auto& path:paths_){std::memcpy(next,path.c_str(),(path.size()+1)*sizeof(wchar_t));next+=path.size()+1;}
             GlobalUnlock(memory);
         } else if (format->cfFormat == PreferredEffectFormat()) {
             memory = GlobalAlloc(GHND, sizeof(DWORD));
@@ -461,7 +464,7 @@ public:
     }
 private:
     LONG references_ = 1;
-    std::wstring path_;
+    std::vector<std::wstring> paths_;
     std::vector<StoredMedium> stored_;
 };
 
@@ -631,8 +634,12 @@ void RevokeFileDrop(HWND window) {
 
 DWORD DragFileReference(HWND owner, const std::wstring& path, HICON icon, bool* droppedOnDesktop,
     bool (*beforeExternalDrop)(void*),void* externalContext) {
+    return DragFileReferences(owner,{path},icon,droppedOnDesktop,beforeExternalDrop,externalContext);
+}
+DWORD DragFileReferences(HWND owner, const std::vector<std::wstring>& paths, HICON icon, bool* droppedOnDesktop,
+    bool (*beforeExternalDrop)(void*),void* externalContext) {
     if (droppedOnDesktop) *droppedOnDesktop = false;
-    IDataObject* data = testing::CreateFileReferenceDataObject(path);
+    IDataObject* data = testing::CreateFileReferencesDataObject(paths);
     if (!data) return DROPEFFECT_NONE;
     IDropSource* source = new (std::nothrow) FileReferenceSource(droppedOnDesktop,nullptr,nullptr,owner,beforeExternalDrop,externalContext);
     if (!source) { data->Release(); return DROPEFFECT_NONE; }
@@ -655,8 +662,13 @@ IDropTarget* AcquireRegisteredFileDropTarget(HWND window) {
     return target;
 }
 IDataObject* CreateFileReferenceDataObject(const std::wstring& path) {
-    if (!IsSupportedPath(path)) return nullptr;
-    try { return new FileReferenceData(path); }
+    return CreateFileReferencesDataObject({path});
+}
+IDataObject* CreateFileReferencesDataObject(const std::vector<std::wstring>& paths) {
+    if(paths.empty() || paths.size()>4096 || std::any_of(paths.begin(),paths.end(),[](const std::wstring& path){return !IsSupportedPath(path);}))return nullptr;
+    SIZE_T bytes=sizeof(DROPFILES)+sizeof(wchar_t);
+    for(const auto& path:paths){bytes+=(path.size()+1)*sizeof(wchar_t);if(bytes>kMaximumDropBytes)return nullptr;}
+    try { return new FileReferenceData(paths); }
     catch (...) { return nullptr; }
 }
 bool IsDesktopDropWindow(HWND window) {

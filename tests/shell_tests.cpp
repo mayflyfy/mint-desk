@@ -87,6 +87,33 @@ void CheckAvailability() {
     Check(SaveLink(shortcut,target),"create real local shortcut without launching it");
     auto status=desk::InspectShellItem(shortcut);
     Check(!status.missing&&!status.watchDirectories.empty(),"existing shortcut watches local changes");
+    HWND owner=CreateWindowExW(0,L"STATIC",L"isolated native file menu",WS_POPUP,0,0,200,100,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    IContextMenu* native=desk::testing::CreateFileContextMenu(owner,{shortcut,target});
+    Check(native!=nullptr,"real Shell context menu binds multiple local file references");
+    if(native) {
+        HMENU menu=CreatePopupMenu();
+        Check(SUCCEEDED(native->QueryContextMenu(menu,0,0x1000,0x6fff,CMF_NORMAL))&&GetMenuItemCount(menu)>0,
+            "native context menu supplies actual file actions");
+        DestroyMenu(menu);native->Release();
+    }
+    const auto nested=directory+L"\\nested";CreateDirectoryW(nested.c_str(),nullptr);
+    const auto other=nested+L"\\other.txt";
+    HANDLE nestedFile=CreateFileW(other.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(nestedFile!=INVALID_HANDLE_VALUE)CloseHandle(nestedFile);
+    native=desk::testing::CreateFileContextMenu(owner,{shortcut,other});
+    Check(native!=nullptr,"native context menu supports card selections from different directories");
+    if(native) {
+        HMENU menu=CreatePopupMenu();
+        Check(SUCCEEDED(native->QueryContextMenu(menu,0,0x1000,0x6fff,CMF_NORMAL))&&GetMenuItemCount(menu)>0,
+            "mixed-folder selection populates real shared native menu commands");
+        DestroyMenu(menu);native->Release();
+    }
+    DeleteFileW(other.c_str());RemoveDirectoryW(nested.c_str());
+    Check(!desk::testing::CreateFileContextMenu(owner,{L"relative.txt"}),"invalid paths cannot create a native file context menu");
+    Check(desk::RenameFileItem(owner,target,L"renamed-app.exe"),"native file operation renames an isolated fixture");
+    Check(GetFileAttributesW(target.c_str())==INVALID_FILE_ATTRIBUTES&&
+        desk::RenameFileItem(owner,directory+L"\\renamed-app.exe",L"fictional-app.exe"),"native rename changes the actual path and can be reversed");
+    DestroyWindow(owner);
     Check(!desk::InspectShellItem(directory).missing,"existing folder retained");
     Check(DeleteFileW(target.c_str())!=FALSE,"simulate software uninstallation");
     Check(desk::InspectShellItem(shortcut).missing,"shortcut to uninstalled local software is stale");

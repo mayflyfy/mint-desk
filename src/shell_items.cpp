@@ -6,6 +6,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <commoncontrols.h>
+#include <commctrl.h>
 
 #include <algorithm>
 #include <limits>
@@ -284,6 +285,141 @@ bool OpenItem(HWND owner, const std::wstring& path) {
 
 bool ShowItemProperties(HWND owner, const std::wstring& path) {
     return Execute(owner, path, L"properties", SEE_MASK_INVOKEIDLIST);
+}
+
+namespace {
+struct MenuMessages {
+    IContextMenu2* second=nullptr;
+    IContextMenu3* third=nullptr;
+    ~MenuMessages(){if(third)third->Release();if(second)second->Release();}
+};
+LRESULT CALLBACK ShellMenuProc(HWND window,UINT message,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR context) {
+    auto& handler=*reinterpret_cast<MenuMessages*>(context);
+    if(message==WM_INITMENUPOPUP || message==WM_MENUCHAR ||
+        ((message==WM_DRAWITEM || message==WM_MEASUREITEM) && wp==0)) {
+        LRESULT result=0;
+        if(handler.third && handler.third->HandleMenuMsg2(message,wp,lp,&result)==S_OK)return result;
+        if(handler.second && message!=WM_MENUCHAR && handler.second->HandleMenuMsg(message,wp,lp)==S_OK)return 0;
+    }
+    return DefSubclassProc(window,message,wp,lp);
+}
+}
+IContextMenu* testing::CreateFileContextMenu(HWND owner,const std::vector<std::wstring>& paths) {
+    if(paths.empty() || paths.size()>4096)return nullptr;
+    struct IdLists {
+        std::vector<PIDLIST_ABSOLUTE> items;
+        ~IdLists(){for(auto item:items)CoTaskMemFree(item);}
+    } lists;
+    for(const auto& path:paths) {
+        if(!IsSupportedPath(path))return nullptr;
+        PIDLIST_ABSOLUTE item=nullptr;
+        if(FAILED(SHParseDisplayName(path.c_str(),nullptr,&item,0,nullptr)) || !item)return nullptr;
+        try{lists.items.push_back(item);}catch(...){CoTaskMemFree(item);throw;}
+    }
+    // Absolute ID lists are relative to the desktop root, which also allows
+    // mixed-parent card selections to expose their shared native commands.
+    ComPtr<IShellFolder> desktop;
+    if(FAILED(SHGetDesktopFolder(desktop.put())))return nullptr;
+    std::vector<PCUITEMID_CHILD> children;
+    for(auto item:lists.items)children.push_back(reinterpret_cast<PCUITEMID_CHILD>(item));
+    IContextMenu* menu=nullptr;
+    if(FAILED(desktop->GetUIObjectOf(owner,static_cast<UINT>(children.size()),children.data(),
+        IID_IContextMenu,nullptr,reinterpret_cast<void**>(&menu))))return nullptr;
+    return menu;
+}
+ContextMenuResult ShowFileContextMenu(HWND owner,const std::vector<std::wstring>& paths,POINT point,
+    bool (*beforeInvoke)(void*),void* context) {
+    ComPtr<IContextMenu> shell;
+    *shell.put()=testing::CreateFileContextMenu(owner,paths);
+    if(!shell.get())return ContextMenuResult::Unavailable;
+    constexpr UINT first=0x1000,last=0x6fff,remove=0x7000;
+    HMENU menu=CreatePopupMenu();
+    if(!menu)return ContextMenuResult::Unavailable;
+    const UINT flags=CMF_NORMAL | (paths.size()==1?CMF_CANRENAME:0) |
+        ((GetKeyState(VK_SHIFT)&0x8000)?CMF_EXTENDEDVERBS:0);
+    if(FAILED(shell->QueryContextMenu(menu,0,first,last,flags))) {DestroyMenu(menu);return ContextMenuResult::Unavailable;}
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(menu,MF_STRING,remove,L"从卡片移除引用（保留原文件）");
+    MenuMessages messages;
+    shell->QueryInterface(IID_IContextMenu3,reinterpret_cast<void**>(&messages.third));
+    if(!messages.third)shell->QueryInterface(IID_IContextMenu2,reinterpret_cast<void**>(&messages.second));
+    const UINT_PTR subclass=reinterpret_cast<UINT_PTR>(&messages);
+    if(!SetWindowSubclass(owner,ShellMenuProc,subclass,reinterpret_cast<DWORD_PTR>(&messages))) {
+        DestroyMenu(menu);return ContextMenuResult::Unavailable;
+    }
+    SetForegroundWindow(owner);
+    const UINT command=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,owner,nullptr);
+    RemoveWindowSubclass(owner,ShellMenuProc,subclass);DestroyMenu(menu);PostMessageW(owner,WM_NULL,0,0);
+    if(command==remove)return ContextMenuResult::RemoveReference;
+    if(command<first || command>last)return ContextMenuResult::Cancelled;
+    wchar_t verb[128]{};
+    shell->GetCommandString(command-first,GCS_VERBW,nullptr,reinterpret_cast<LPSTR>(verb),ARRAYSIZE(verb));
+    if(!_wcsicmp(verb,L"rename"))return ContextMenuResult::Rename;
+    if(beforeInvoke && !beforeInvoke(context))return ContextMenuResult::Cancelled;
+    CMINVOKECOMMANDINFOEX invoke{};
+    invoke.cbSize=sizeof(invoke);invoke.fMask=CMIC_MASK_UNICODE|CMIC_MASK_PTINVOKE;
+    invoke.hwnd=owner;invoke.lpVerb=MAKEINTRESOURCEA(command-first);invoke.lpVerbW=MAKEINTRESOURCEW(command-first);
+    invoke.nShow=SW_SHOWNORMAL;invoke.ptInvoke=point;
+    if(GetKeyState(VK_CONTROL)&0x8000)invoke.fMask|=CMIC_MASK_CONTROL_DOWN;
+    if(GetKeyState(VK_SHIFT)&0x8000)invoke.fMask|=CMIC_MASK_SHIFT_DOWN;
+    return SUCCEEDED(shell->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&invoke)))
+        ?ContextMenuResult::Invoked:ContextMenuResult::Cancelled;
+}
+
+namespace {
+struct NamePrompt { std::wstring name; };
+INT_PTR CALLBACK NamePromptProc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
+    auto* prompt=reinterpret_cast<NamePrompt*>(GetWindowLongPtrW(window,DWLP_USER));
+    if(message==WM_INITDIALOG) {
+        prompt=reinterpret_cast<NamePrompt*>(lp);SetWindowLongPtrW(window,DWLP_USER,lp);
+        SetDlgItemTextW(window,1001,prompt->name.c_str());SendDlgItemMessageW(window,1001,EM_SETLIMITTEXT,255,0);
+        const auto dot=prompt->name.find_last_of(L'.');
+        SendDlgItemMessageW(window,1001,EM_SETSEL,0,dot==std::wstring::npos?static_cast<LPARAM>(-1):static_cast<LPARAM>(dot));
+        return TRUE;
+    }
+    if(message==WM_COMMAND && LOWORD(wp)==IDOK && prompt) {
+        wchar_t value[256]{};GetDlgItemTextW(window,1001,value,ARRAYSIZE(value));
+        std::wstring name=value;
+        if(name.empty() || name==L"." || name==L".." || name.find_first_of(L"\\/:*?\"<>|")!=std::wstring::npos ||
+            name.back()==L'.' || name.back()==L' ') {
+            MessageBoxW(window,L"请输入有效的文件名。",L"重命名",MB_OK|MB_ICONINFORMATION);return TRUE;
+        }
+        prompt->name=std::move(name);EndDialog(window,IDOK);return TRUE;
+    }
+    if(message==WM_COMMAND && LOWORD(wp)==IDCANCEL){EndDialog(window,IDCANCEL);return TRUE;}
+    return FALSE;
+}
+}
+std::wstring PromptFileName(HWND owner,const std::wstring& currentName) {
+    std::vector<WORD> data;
+    auto word=[&](WORD value){data.push_back(value);};
+    auto dword=[&](DWORD value){word(static_cast<WORD>(value));word(static_cast<WORD>(value>>16));};
+    auto text=[&](const wchar_t* value){while(*value)word(*value++);word(0);};
+    dword(WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT|DS_CENTER);dword(0);
+    word(3);word(0);word(0);word(280);word(70);word(0);word(0);text(L"重命名文件");word(9);text(L"Microsoft YaHei UI");
+    auto control=[&](DWORD style,WORD x,WORD y,WORD width,WORD height,WORD id,WORD kind,const wchar_t* label) {
+        if(data.size()%2)word(0);
+        dword(style|WS_CHILD|WS_VISIBLE|WS_TABSTOP);dword(0);word(x);word(y);word(width);word(height);word(id);
+        word(0xffff);word(kind);text(label);word(0);
+    };
+    control(WS_BORDER|ES_AUTOHSCROLL,8,10,264,16,1001,0x81,L"");
+    control(BS_DEFPUSHBUTTON,164,43,50,16,IDOK,0x80,L"确定");
+    control(BS_PUSHBUTTON,222,43,50,16,IDCANCEL,0x80,L"取消");
+    NamePrompt prompt{currentName};
+    return DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<DLGTEMPLATE*>(data.data()),owner,
+        NamePromptProc,reinterpret_cast<LPARAM>(&prompt))==IDOK?prompt.name:std::wstring{};
+}
+bool RenameFileItem(HWND owner,const std::wstring& path,const std::wstring& newName) {
+    if(!IsSupportedPath(path) || newName.empty() || newName==L"." || newName==L".." ||
+        newName.find_first_of(L"\\/:*?\"<>|")!=std::wstring::npos)return false;
+    ComPtr<IFileOperation> operation;ComPtr<IShellItem> item;
+    if(FAILED(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_INPROC_SERVER,IID_IFileOperation,
+        reinterpret_cast<void**>(operation.put()))) ||
+        FAILED(SHCreateItemFromParsingName(path.c_str(),nullptr,IID_IShellItem,reinterpret_cast<void**>(item.put()))))return false;
+    operation->SetOwnerWindow(owner);operation->SetOperationFlags(FOF_ALLOWUNDO|FOF_NOCONFIRMMKDIR);
+    BOOL aborted=TRUE;
+    return SUCCEEDED(operation->RenameItem(item.get(),newName.c_str(),nullptr)) &&
+        SUCCEEDED(operation->PerformOperations()) && SUCCEEDED(operation->GetAnyOperationsAborted(&aborted)) && !aborted;
 }
 
 bool RevealItem(HWND, const std::wstring& path) {

@@ -1,6 +1,7 @@
 ﻿param(
     [string]$Compiler = '',
-    [switch]$BuildOnly
+    [switch]$BuildOnly,
+    [string[]]$Suite = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,7 +37,7 @@ try {
         '-Wall', '-Wextra', '-Wpedantic', '-Wl,--dynamicbase', '-Wl,--nxcompat'
     )
     $libraries = @(
-        '-lcomctl32', '-lshell32', '-lole32', '-luuid', '-lshlwapi', '-ladvapi32',
+        '-lwtsapi32', '-lcomctl32', '-lshell32', '-lole32', '-luuid', '-lshlwapi', '-ladvapi32',
         '-ldwmapi', '-lgdi32', '-luser32', '-lcomdlg32', '-lgdiplus', '-lmsimg32'
     )
     $cases = @(
@@ -53,6 +54,10 @@ try {
         @{ Name = 'dragdrop_tests'; Sources = @('tests\dragdrop_tests.cpp', 'src\dragdrop.cpp', 'src\shell_items.cpp', 'src\alpha_surface.cpp'); Extra = @() },
         @{ Name = 'ui_tests'; Sources = @('tests\ui_tests.cpp', 'src\state.cpp', 'src\shell_items.cpp', 'src\snap.cpp', 'src\desktop_menu.cpp', 'src\startup_integration.cpp', 'src\install_support.cpp', 'src\dragdrop.cpp', 'src\alpha_surface.cpp', 'src\desktop_items.cpp', 'src\hidden_items.cpp', 'src\glass_backdrop.cpp', 'src\file_helper.cpp'); Extra = @('-municode') }
     )
+    if ($Suite.Count) {
+        foreach ($name in $Suite) { if ($name -notin @($cases.Name)) { throw ('Unknown test suite: '+$name) } }
+        $cases = @($cases | Where-Object { $_.Name -in $Suite })
+    }
     foreach ($case in $cases) {
         $executable = Join-Path $outputDirectory ($case.Name + '.exe')
         $sources = @($case.Sources | ForEach-Object { Join-Path $projectDirectory $_ })

@@ -57,7 +57,7 @@ try {
         '-Wall', '-Wextra', '-Wpedantic', '-Wl,--gc-sections', '-Wl,--dynamicbase', '-Wl,--nxcompat',
         '-o', $executable
     ) + $sourceFiles + @($resourceObject) + @(
-        '-lcomctl32', '-lshell32', '-lole32', '-luuid', '-lshlwapi', '-ladvapi32',
+        '-lwtsapi32', '-lcomctl32', '-lshell32', '-lole32', '-luuid', '-lshlwapi', '-ladvapi32',
         '-ldwmapi', '-lgdi32', '-luser32', '-lcomdlg32', '-lmsimg32'
     )
     & $Compiler @compilerArguments

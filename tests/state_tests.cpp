@@ -1,6 +1,7 @@
 #include "../src/state.h"
 
 #include <cstdio>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -10,7 +11,7 @@ void Check(bool condition, const char* label) {
     if (!condition) { std::fprintf(stderr, "FAIL: %s\n", label); ++failures; }
 }
 bool Same(const desk::AppState& a, const desk::AppState& b) {
-    if (a.nextId != b.nextId || a.opacity != b.opacity || a.cards.size() != b.cards.size()) return false;
+    if (a.nextId != b.nextId || a.opacity != b.opacity || a.cards.size() != b.cards.size() || a.displayLayouts.size()!=b.displayLayouts.size()) return false;
     for (size_t i = 0; i < a.cards.size(); ++i) {
         const auto& x = a.cards[i];
         const auto& y = b.cards[i];
@@ -18,6 +19,14 @@ bool Same(const desk::AppState& a, const desk::AppState& b) {
             x.x != y.x || x.y != y.y || x.width != y.width || x.height != y.height ||
             x.layout != y.layout || x.locked != y.locked || x.collapsed != y.collapsed ||
             x.paths != y.paths) return false;
+    }
+    for(size_t i=0;i<a.displayLayouts.size();++i) {
+        const auto& x=a.displayLayouts[i];const auto& y=b.displayLayouts[i];
+        if(x.topology!=y.topology || x.placements.size()!=y.placements.size())return false;
+        for(size_t j=0;j<x.placements.size();++j) {
+            const auto& p=x.placements[j];const auto& q=y.placements[j];
+            if(p.cardId!=q.cardId || p.monitor!=q.monitor || p.x!=q.x || p.y!=q.y || p.width!=q.width || p.height!=q.height)return false;
+        }
     }
     return true;
 }
@@ -67,9 +76,9 @@ void AppendText(std::vector<unsigned char>& data, const std::wstring& value) {
     }
 }
 // Encode the original format independently so migration also protects path ordering.
-std::vector<unsigned char> LegacyFixture(const desk::AppState& state) {
+std::vector<unsigned char> LegacyFixture(const desk::AppState& state,uint32_t version=1) {
     std::vector<unsigned char> data{'D', 'S', 'K', 'C', 'R', 'D', '0', '1'};
-    Append32(data, 1);
+    Append32(data, version);
     Append32(data, 0);
     Append32(data, 0);
     Append32(data, state.nextId);
@@ -85,6 +94,7 @@ std::vector<unsigned char> LegacyFixture(const desk::AppState& state) {
         Append32(data, static_cast<uint32_t>(card.height));
         Append32(data, static_cast<uint32_t>(card.layout));
         Append32(data, card.locked ? 1 : 0);
+        if(version>=2)Append32(data,card.collapsed?1:0);
         Append32(data, static_cast<uint32_t>(card.paths.size()));
         for (const auto& path : card.paths) AppendText(data, path);
     }
@@ -148,12 +158,14 @@ int main() {
         "version 1 preserves all three cards and paths; defaults expanded with transparent background");
     Check(testing::SaveStateToDirectory(directory, loaded), "upgrade version 1 to version 2");
     const auto migratedBytes = Read(primary);
-    Check(migratedBytes.size() > 12 && migratedBytes[8] == 2 && Read(backup) == legacyBytes,
-        "upgrade writes version 2 and retains exact version 1 backup");
+    Check(migratedBytes.size() > 12 && migratedBytes[8] == 3 && Read(backup) == legacyBytes,
+        "upgrade writes version 3 and retains exact version 1 backup");
     Check(testing::LoadStateFromDirectory(directory, loaded) && Same(loaded, legacy),
         "migrated version 2 preserves every legacy field");
 
     original.cards[0].collapsed = true;
+    Write(primary,LegacyFixture(original,2));DeleteFileW(backup.c_str());
+    Check(testing::LoadStateFromDirectory(directory,loaded)&&Same(loaded,original),"version 2 layouts remain readable before monitor-profile migration");
     Check(testing::SaveStateToDirectory(directory, original), "save first state");
     Check(testing::LoadStateFromDirectory(directory, loaded) && Same(loaded, original),
         "version 2 Unicode, collapsed flag and expanded height round trip");
@@ -175,7 +187,7 @@ int main() {
     Check(!testing::LoadStateFromDirectory(directory, loaded) && Same(loaded, sentinel),
         "failed load preserves caller state");
     auto badVersion = valid;
-    Put32(badVersion, 8, 3);
+    Put32(badVersion, 8, 4);
     Write(primary, badVersion);
     Check(!testing::LoadStateFromDirectory(directory, loaded), "unknown version rejected");
     auto hugeCount = valid;
@@ -275,6 +287,29 @@ int main() {
             "expanded capture records actual native window height");
         DestroyWindow(captureWindow);
     }
+    std::vector<MonitorInfo> dual={{L"DISPLAY1",{0,0,1920,1040},96,L"physical-a"},
+        {L"DISPLAY2",{-2560,0,0,1400},144,L"physical-b"}};
+    CardState preferred=original.cards[0];preferred.monitor=L"physical-b";preferred.x=100;preferred.y=200;preferred.collapsed=false;
+    auto reordered=dual;reordered[0].device=L"DISPLAY2";reordered[1].device=L"DISPLAY1";std::reverse(reordered.begin(),reordered.end());
+    const auto physicalRect=ResolveCardRect(preferred,reordered);
+    Check(physicalRect.left==-2410&&physicalRect.top==300,"physical display identity survives reversed enumeration and reassigned DISPLAYn names");
+    Check(DisplayTopology(dual)==DisplayTopology(reordered),"topology identity is independent of enumeration and GDI aliases");
+    auto single=std::vector<MonitorInfo>{dual[0]};
+    std::vector<AppState::DisplayLayout> layouts;
+    RememberCardPlacement(layouts,preferred,dual);
+    const auto fallback=ResolveCardRect(preferred,single);
+    Check(fallback.left>=0&&preferred.monitor==L"physical-b"&&preferred.x==100,"temporary single-screen fallback preserves disconnected home coordinates");
+    CardState singlePlacement=preferred;singlePlacement.monitor=L"physical-a";singlePlacement.x=45;singlePlacement.y=60;singlePlacement.height=360;
+    RememberCardPlacement(layouts,singlePlacement,single);
+    const auto restored=CardForDisplays(singlePlacement,layouts,reordered);
+    const auto onSingle=CardForDisplays(preferred,layouts,single);
+    Check(restored.monitor==L"physical-b"&&restored.x==100&&restored.y==200&&onSingle.monitor==L"physical-a"&&onSingle.x==45&&onSingle.height==360,
+        "single and dual monitor preferences restore independently");
+    AppState profiled=original;profiled.displayLayouts=layouts;
+    Check(testing::SaveStateToDirectory(directory,profiled)&&testing::LoadStateFromDirectory(directory,loaded)&&Same(profiled,loaded),
+        "display profiles round trip without losing legacy card state");
+    profiled.displayLayouts[0].placements.push_back(profiled.displayLayouts[0].placements[0]);
+    Check(!testing::SaveStateToDirectory(directory,profiled),"duplicate profile card placements are rejected");
     Check(!EnumerateMonitors().empty(), "native monitor enumeration");
     Check(!ExecutablePath().empty(), "native executable path");
 
