@@ -19,6 +19,14 @@ jobs:
           location: C:\msys64
           update: false
           install: mingw-w64-x86_64-gcc
+      - name: Configure native compiler runtime path
+        shell: pwsh
+        run: |
+          $compilerDirectory = '${{ steps.msys2.outputs.msys2-location }}/mingw64/bin'
+          $compilerDirectory >> $env:GITHUB_PATH
+          $env:PATH = $compilerDirectory + ';' + $env:PATH
+          & (Join-Path $compilerDirectory 'g++.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'The selected MinGW compiler cannot start.' }
       - name: Test native behavior
         shell: pwsh
         run: ./tests/run-tests.ps1 -Compiler '${{ steps.msys2.outputs.msys2-location }}/mingw64/bin/g++.exe'

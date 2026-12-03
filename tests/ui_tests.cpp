@@ -698,6 +698,11 @@ void TestManagedDesktopDropIdentity(const Fixture& fixture) {
             if(fullCard){ShowWindow(fullCard->hwnd,SW_HIDE);CheckUi(!cardDrop(*first,*fullCard,0)&&first->state.paths.size()==1&&
                 desk::ResolveDesktopItem(original)==managed&&ReferenceCount(original)==1,
                 "a full target rejects a move while preserving source and sole managed payload");HandleCommand(fullCard,RemoveCard);}
+            AddPaths(*second,{managed});
+            CheckUi(ReferenceCount(original)==2&&RestoreSelectionToDesktop(*first,{original})&&
+                first->state.paths.empty()&&ReferenceCount(original)==1&&
+                GetFileAttributesW(original.c_str())!=INVALID_FILE_ATTRIBUTES,
+                "explicit desktop drop restores a shared file even when another card retains a reference");
         }
         CheckUi(desk::RestoreDesktopItems() &&
             GetFileAttributesW(original.c_str()) != INVALID_FILE_ATTRIBUTES &&

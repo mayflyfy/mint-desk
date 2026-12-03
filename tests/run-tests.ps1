@@ -64,7 +64,7 @@ try {
         Write-Host ('Building ' + $case.Name + '...')
         $arguments = $commonArguments + @($case.Extra) + @('-o', $executable) + $sources + $libraries
         & $Compiler @arguments
-        if ($LASTEXITCODE -ne 0) { throw ($case.Name + ' compilation failed.') }
+        if ($LASTEXITCODE -ne 0) { throw ($case.Name + ' compilation failed (exit ' + $LASTEXITCODE + ').') }
     }
     if (-not $BuildOnly) {
         foreach ($case in $cases) {

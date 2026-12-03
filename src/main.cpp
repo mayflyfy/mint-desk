@@ -1411,6 +1411,20 @@ bool MoveSelectionBetweenCards(Card& source,Card& target,const std::vector<std::
     Invalidate(target);return true;
 }
 
+bool RestoreSelectionToDesktop(Card& card,const std::vector<std::wstring>& references) {
+    for(const auto& reference:references)if(!ReleaseDesktopWithPermission(reference)) {
+        Notify(card,L"桌面项目暂时无法还原，请关闭占用它的程序后重试");return false;
+    }
+    // A reference in another card must not prevent an explicit desktop drop
+    // from restoring the original file's visibility/location.
+    card.selectedTokens.clear();card.selected=-1;
+    for(size_t i=0;i<card.items.size();++i)
+        if(std::any_of(references.begin(),references.end(),[&](const std::wstring& value){return !_wcsicmp(value.c_str(),card.state.paths[i].c_str());})) {
+            card.selectedTokens.push_back(card.items[i].token);if(card.selected<0)card.selected=static_cast<int>(i);
+        }
+    HandleCommand(&card,RemoveItem);return true;
+}
+
 void SyncItemWatches() {
     std::vector<std::wstring> directories;
     for (const auto& card : app.cards) for (const auto& item : card->items)
@@ -1665,7 +1679,7 @@ LRESULT CardMessage(Card& c, HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
                 cardDrag.Finish();
                 ClearDragFeedback(c);
                 if (desktopDrop) {
-                    HandleCommand(&c,RemoveItem);
+                    RestoreSelectionToDesktop(c,references);
                     Invalidate(c); return 0;
                 }
                 if (effect!=DROPEFFECT_NONE&&!handledInside) StartFeedback(c,true,p);
