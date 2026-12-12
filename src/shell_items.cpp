@@ -303,6 +303,46 @@ LRESULT CALLBACK ShellMenuProc(HWND window,UINT message,WPARAM wp,LPARAM lp,UINT
     }
     return DefSubclassProc(window,message,wp,lp);
 }
+
+IContextMenu* FolderMenu(HWND owner, IShellFolder* folder, std::vector<PCUITEMID_CHILD>& children) {
+    IContextMenu* menu = nullptr;
+    if (FAILED(folder->GetUIObjectOf(owner, static_cast<UINT>(children.size()), children.data(),
+            IID_IContextMenu, nullptr, reinterpret_cast<void**>(&menu)))) return nullptr;
+    return menu;
+}
+
+// For a selection spanning folders, let the Shell give each item an ID in
+// one temporary results folder. Never pass absolute PIDLs as child IDs.
+IContextMenu* MixedFolderMenu(HWND owner, const std::vector<PIDLIST_ABSOLUTE>& items) {
+    ComPtr<IExplorerBrowser> browser;
+    if (FAILED(CoCreateInstance(CLSID_ExplorerBrowser, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(browser.put())))) return nullptr;
+    RECT empty{};
+    browser->SetOptions(static_cast<EXPLORER_BROWSER_OPTIONS>(
+        EBO_NAVIGATEONCE | EBO_NOPERSISTVIEWSTATE | EBO_NOTRAVELLOG));
+    if (FAILED(browser->Initialize(owner, &empty, nullptr))) return nullptr;
+    struct ViewScope {
+        IExplorerBrowser* browser;
+        std::vector<PITEMID_CHILD> ids;
+        ~ViewScope() {
+            for (auto id : ids) CoTaskMemFree(id);
+            browser->Destroy();
+        }
+    } scope{browser.get(), {}};
+    ComPtr<IFolderView> view;
+    ComPtr<IResultsFolder> results;
+    ComPtr<IShellFolder> folder;
+    if (FAILED(browser->FillFromObject(nullptr, EBF_NODROPTARGET)) ||
+        FAILED(browser->GetCurrentView(IID_PPV_ARGS(view.put()))) ||
+        FAILED(view->GetFolder(IID_PPV_ARGS(results.put()))) ||
+        FAILED(results->QueryInterface(IID_PPV_ARGS(folder.put())))) return nullptr;
+    scope.ids.resize(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (FAILED(results->AddIDList(items[i], &scope.ids[i])) || !scope.ids[i]) return nullptr;
+    }
+    std::vector<PCUITEMID_CHILD> children(scope.ids.begin(), scope.ids.end());
+    return FolderMenu(owner, folder.get(), children);
+}
 }
 IContextMenu* testing::CreateFileContextMenu(HWND owner,const std::vector<std::wstring>& paths) {
     if(paths.empty() || paths.size()>4096)return nullptr;
@@ -316,16 +356,23 @@ IContextMenu* testing::CreateFileContextMenu(HWND owner,const std::vector<std::w
         if(FAILED(SHParseDisplayName(path.c_str(),nullptr,&item,0,nullptr)) || !item)return nullptr;
         try{lists.items.push_back(item);}catch(...){CoTaskMemFree(item);throw;}
     }
-    // Absolute ID lists are relative to the desktop root, which also allows
-    // mixed-parent card selections to expose their shared native commands.
-    ComPtr<IShellFolder> desktop;
-    if(FAILED(SHGetDesktopFolder(desktop.put())))return nullptr;
+    const auto first = lists.items.front();
+    if (lists.items.size() > 1) {
+        PIDLIST_ABSOLUTE parent = ILCloneFull(first);
+        if (!parent) return nullptr;
+        const bool sameFolder = ILRemoveLastID(parent) &&
+            std::all_of(lists.items.begin() + 1, lists.items.end(),
+                [parent](PCIDLIST_ABSOLUTE item) { return ILIsParent(parent, item, TRUE); });
+        CoTaskMemFree(parent);
+        if (!sameFolder) return MixedFolderMenu(owner, lists.items);
+    }
+    // The parent provides the actual file-type verbs. A desktop menu can
+    // report that Open succeeded without ever launching the selected file.
+    ComPtr<IShellFolder> folder;
+    if (FAILED(SHBindToParent(first, IID_PPV_ARGS(folder.put()), nullptr))) return nullptr;
     std::vector<PCUITEMID_CHILD> children;
-    for(auto item:lists.items)children.push_back(reinterpret_cast<PCUITEMID_CHILD>(item));
-    IContextMenu* menu=nullptr;
-    if(FAILED(desktop->GetUIObjectOf(owner,static_cast<UINT>(children.size()),children.data(),
-        IID_IContextMenu,nullptr,reinterpret_cast<void**>(&menu))))return nullptr;
-    return menu;
+    for (auto item : lists.items) children.push_back(ILFindLastID(item));
+    return FolderMenu(owner, folder.get(), children);
 }
 ContextMenuResult ShowFileContextMenu(HWND owner,const std::vector<std::wstring>& paths,POINT point,
     bool (*beforeInvoke)(void*),void* context) {

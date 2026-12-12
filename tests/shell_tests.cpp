@@ -76,10 +76,77 @@ bool SaveLink(const std::wstring& path,const std::wstring& target) {
     if(link)link->Release();
     return okay;
 }
+
+// Invoke a real Shell command on an isolated script. A nonempty menu and a
+// successful HRESULT alone did not catch the desktop-folder binding bug.
+void CheckBatchMenu(HWND owner, const std::wstring& directory, const wchar_t* name, DWORD attributes) {
+    const auto script = directory + L"\\" + name;
+    const auto marker = script + L".opened";
+    HANDLE file = CreateFileW(script.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, attributes, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "create a private batch menu fixture");
+    if (file == INVALID_HANDLE_VALUE) return;
+    constexpr char body[] = "@echo opened>\"%~f0.opened\"\r\n";
+    DWORD written = 0;
+    const bool ready = WriteFile(file, body, sizeof(body) - 1, &written, nullptr) && written == sizeof(body) - 1;
+    CloseHandle(file);
+    Check(ready, "write the marker-only batch script");
+    const DWORD original = GetFileAttributesW(script.c_str());
+    IContextMenu* native = ready ? desk::testing::CreateFileContextMenu(owner, {script}) : nullptr;
+    HMENU menu = CreatePopupMenu();
+    constexpr UINT first = 0x1000, last = 0x6fff;
+    UINT open = 0;
+    if (native && menu && SUCCEEDED(native->QueryContextMenu(menu, 0, first, last, CMF_CANRENAME))) {
+        for (int i = 0; i < GetMenuItemCount(menu); ++i) {
+            const UINT id = GetMenuItemID(menu, i);
+            if (id < first || id > last) continue;
+            wchar_t verb[128]{};
+            if (SUCCEEDED(native->GetCommandString(id - first, GCS_VERBW, nullptr,
+                    reinterpret_cast<LPSTR>(verb), ARRAYSIZE(verb))) && !_wcsicmp(verb, L"open")) {
+                open = id;
+                break;
+            }
+        }
+    }
+    if (menu) DestroyMenu(menu);
+    Check(open != 0, "batch file has a native Open command");
+    if (open) {
+        CMINVOKECOMMANDINFOEX invoke{};
+        invoke.cbSize = sizeof(invoke);
+        invoke.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+        invoke.hwnd = owner;
+        invoke.lpVerb = MAKEINTRESOURCEA(open - first);
+        invoke.lpVerbW = MAKEINTRESOURCEW(open - first);
+        invoke.nShow = SW_HIDE;
+        Check(SUCCEEDED(native->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&invoke))),
+              "invoke batch file using its native menu offset");
+        const auto deadline = GetTickCount64() + 5000;
+        HANDLE output = INVALID_HANDLE_VALUE;
+        do {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            output = CreateFileW(marker.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (output != INVALID_HANDLE_VALUE) break;
+            Sleep(15);
+        } while (GetTickCount64() < deadline);
+        char data[16]{};
+        DWORD length = 0;
+        Check(output != INVALID_HANDLE_VALUE && ReadFile(output, data, sizeof(data), &length, nullptr) &&
+            length == 8 && !std::memcmp(data, "opened\r\n", 8), "Open launched the selected script");
+        if (output != INVALID_HANDLE_VALUE) CloseHandle(output);
+    }
+    if (native) native->Release();
+    Check(GetFileAttributesW(script.c_str()) == original, "menu launch preserves hidden and system attributes");
+    DeleteFileW(marker.c_str());
+    DeleteFileW(script.c_str());
+}
+
 void CheckAvailability() {
     wchar_t temp[MAX_PATH]{};GetTempPathW(MAX_PATH,temp);
     const auto directory=std::wstring(temp)+L"MintDesk-shell-"+std::to_wstring(GetCurrentProcessId());
-    Check(CreateDirectoryW(directory.c_str(),nullptr)!=FALSE,"create availability fixtures");
+    if (!CreateDirectoryW(directory.c_str(),nullptr)) { Check(false,"create availability fixtures"); return; }
     const auto target=directory+L"\\fictional-app.exe",shortcut=directory+L"\\application.lnk";
     HANDLE file=CreateFileW(target.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
     Check(file!=INVALID_HANDLE_VALUE,"create fictional uninstall target");
@@ -88,6 +155,8 @@ void CheckAvailability() {
     auto status=desk::InspectShellItem(shortcut);
     Check(!status.missing&&!status.watchDirectories.empty(),"existing shortcut watches local changes");
     HWND owner=CreateWindowExW(0,L"STATIC",L"isolated native file menu",WS_POPUP,0,0,200,100,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    CheckBatchMenu(owner, directory, L"\u6d4b\u8bd5 hidden.bat", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    CheckBatchMenu(owner, directory, L"ordinary script.cmd", FILE_ATTRIBUTE_NORMAL);
     IContextMenu* native=desk::testing::CreateFileContextMenu(owner,{shortcut,target});
     Check(native!=nullptr,"real Shell context menu binds multiple local file references");
     if(native) {
@@ -131,7 +200,7 @@ void CheckAvailability() {
 } // namespace
 
 int main() {
-    const HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    const HRESULT com=OleInitialize(nullptr);
     using desk::IsSupportedPath;
     Check(IsSupportedPath(L"C:\\Windows\\explorer.exe"), "absolute drive path");
     Check(IsSupportedPath(L"D:/folder/file.lnk"), "forward slash drive path");
@@ -179,6 +248,6 @@ int main() {
     Check(!invalid.icon, "invalid reference never invokes shell icon lookup");
 
     if (!failures) std::puts("Shell item tests passed.");
-    if(SUCCEEDED(com))CoUninitialize();
+    if(SUCCEEDED(com))OleUninitialize();
     return failures ? 1 : 0;
 }

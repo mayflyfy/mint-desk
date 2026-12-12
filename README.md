@@ -4,11 +4,11 @@
 
 [下载最新版](https://github.com/mayflyfy/mint-desk/releases/latest) · [使用说明](docs/usage.md) · [参与开发](CONTRIBUTING.md)
 
-| 轻巧一点 | v0.10.0 Windows x64 |
+| 轻巧一点 | v0.10.1 Windows x64 |
 | --- | --- |
-| 单文件 EXE | **约 0.47 MB**（约 462 KiB） |
+| 单文件 EXE | **约 0.48 MB**（约 465 KiB） |
 | 可选安装包 | **约 2.2 MB**；可选目录与启动选项 |
-| ZIP 下载包 | **约 0.22 MB** |
+| ZIP 下载包 | **约 0.23 MB** |
 | 运行依赖 | **无需额外依赖或运行库**，解压即用 |
 | 内存占用 | v0.8.2 主进程工作集实测 **约 31 MiB**；私有内存约 9 MiB¹ |
 | 安静运行 | **无广告、推广和通知弹窗** |

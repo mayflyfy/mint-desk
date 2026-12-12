@@ -1,6 +1,6 @@
 # Verification
 
-Current version: v0.10.0, Windows x64. Results describe tested environments, not every machine.
+Current version: v0.10.1, Windows x64. Results describe tested environments, not every machine.
 
 ## Automated checks
 
@@ -9,7 +9,7 @@ Current version: v0.10.0, Windows x64. Results describe tested environments, not
 | Suite | Coverage |
 | --- | --- |
 | state | CRC, backup recovery, Unicode, layouts, monitor geometry |
-| shell | Path validation, icon ownership, missing local files and shortcut targets, preservation of remote references |
+| shell | Path validation, icon ownership, stale local items, remote references, native menus, BAT and CMD execution, file renaming |
 | snap | Screen/card alignment, cumulative one-pixel drag/resize escape, guide geometry, negative coordinates, DPI |
 | desktop_menu | Isolated registry registration, quoting, one dynamic action |
 | startup_integration | First-run defaults, installer choices, persistent opt-outs, reserved update preference, partial retry, enabled-entry path refresh; isolated native shortcut creation, identity/visibility preservation, collision and ownership protection |
@@ -27,6 +27,8 @@ Tests do not require real user files or installed third-party apps. Geometry and
 
 ## Local observations
 
+- v0.10.1 passed the Shell and UI suites. The native Open command ran isolated scripts with spaces or Unicode in their names and produced the expected markers. The BAT fixture retained its hidden and system attributes. File menus were also checked for same-folder and mixed-folder selections. No personal scripts or elevated commands were run.
+- The v0.10.1 installer passed the isolated installation, upgrade and removal tests. The standalone EXE is 475,648 bytes and the full installer is 2,237,187 bytes.
 - The v0.10.0 full installer lifecycle checks passed. A local upgrade verified unchanged card contents, preferred geometry and install opt-outs, then started the new binary and persisted display profiles. The standalone EXE is 473,088 bytes; setup is 2,236,411 bytes. Physical display power buttons and a real lock/unlock cycle remain outside the automated fixture checks.
 - v0.10.0 passed the twelve native suites, with focused Shell/UI checks after selection-refresh changes. New fixtures simulate physical monitor identities with reassigned DISPLAYn aliases, separate single/dual profiles, disconnection fallback, unsolicited OS movement, lock/unlock and resume. They also cover v1/v2 migration and v3 profile persistence, visible box selection in both layouts, Ctrl/Shift/all selection, multi-file native exports and ordered moves/copies, stale-entry selection repair, native menus across different parent directories, and an isolated Shell rename. These tests do not power-cycle real monitors or lock the user's live session.
 - The v0.9.1 isolated installer lifecycle suite passed fresh installation, upgrades, saved opt-outs, portable migration, blocked restoration, and uninstall preservation. Chinese fixture names are now read correctly by Windows PowerShell as well as PowerShell 7.

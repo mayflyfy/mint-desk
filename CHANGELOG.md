@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1 — 2026-12-12
+
+- Fix Open on the native menu for batch files, including hidden desktop scripts. Use the actual parent folder so file-specific commands such as Edit and Run as administrator appear when registered.
+- Use a temporary Shell results folder for selections spanning different directories. Each menu command targets the selected files.
+- Verify that Open executes isolated BAT and CMD fixtures and preserves their visibility attributes.
+
 ## 0.10.0 — 2026-12-03
 
 - Identify physical displays independently of changing DISPLAYn names and preserve separate single/multiple-monitor placements.

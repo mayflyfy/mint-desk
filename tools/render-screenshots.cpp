@@ -153,7 +153,7 @@ int wmain(int argc, wchar_t** argv) {
         Caption(canvas, L"网格 / 列表切换   ·   锁定位置   ·   收起展开   ·   自由缩放", {506, 806, 1396, 849}, 18, kText);
         Caption(canvas, L"左键框选 / Ctrl 多选 / Shift 连选  ·  批量拖动与复制  ·  文件原生右键菜单", {46, 879, 1396, 909}, 18, kText);
         Caption(canvas, L"边缘吸附与对齐线  ·  单双屏独立布局  ·  解锁 / 唤醒恢复位置  ·  桌面原项隐藏 / 退出恢复", {46, 917, 1396, 947}, 17, kMuted);
-        Caption(canvas, L"开机启动  /  桌面右键  /  背景透明度可选     ·     v0.10.0  Windows x64  ·  MIT", {46, 954, 1396, 980}, 16, kMuted);
+        Caption(canvas, L"开机启动  /  桌面右键  /  背景透明度可选     ·     v0.10.1  Windows x64  ·  MIT", {46, 954, 1396, 980}, 16, kMuted);
         okay = SaveImage(image, std::wstring(argv[1]) + L"\\overview.png") && okay;
         Background(canvas, L"拖动即可整理 · 入口与原文件分开管理", L"拖动时显示真实图标，插入线提示排序位置；跨卡片移动，按住 Ctrl 保留源入口。");
         documents->boxSelecting=false;SelectSingle(*documents,2);documents->draggingOut = true;documents->dropHovered = true;
